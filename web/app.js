@@ -700,29 +700,76 @@ function startAutoRefresh() {
 }
 
 // ==========================================================================
-// Performance Benchmark & Productivity Proof Logic (Before vs After)
+// Theoretical CFS Scheduling Model (Derived from kernel sched_prio_to_weight)
+// Matches module2_governor/governor.c apply_policy() rules.
+// NOTE: This models exact weight proportions for 5 continuously runnable
+// tasks — NOT measured wall-clock build times or keystroke latencies.
 // ==========================================================================
 let currentPerfMode = "before";
+const GAUGE_CIRCUMFERENCE = 302;
+const DEV_CATEGORIES = new Set(["build_process", "development_tool", "development_server"]);
 
 const MATRIX_BEFORE_DATA = [
-  { pid: 1105, name: "gcc", category: "build_process", nice: 0, weight: 1024, share: "28.4%", status: "Contended (Nice 0)" },
-  { pid: 1042, name: "code-server", category: "development_tool", nice: 0, weight: 1024, share: "5.0%", status: "Contended (Nice 0)" },
-  { pid: 512, name: "rsyslogd", category: "background_process", nice: 0, weight: 1024, share: "24.8%", status: "Unconstrained (Nice 0)" },
-  { pid: 840, name: "tracker-miner-fs", category: "background_process", nice: 0, weight: 1024, share: "21.6%", status: "Unconstrained (Nice 0)" },
-  { pid: 1340, name: "node-worker", category: "development_server", nice: 0, weight: 1024, share: "20.2%", status: "Contended (Nice 0)" }
+  { pid: 1105, name: "gcc",              category: "build_process",      nice: 0,  status: "Baseline (Nice 0)" },
+  { pid: 1042, name: "code-server",      category: "development_tool",   nice: 0,  status: "Baseline (Nice 0)" },
+  { pid: 1340, name: "node-worker",      category: "development_server", nice: 0,  status: "Baseline (Nice 0)" },
+  { pid: 512,  name: "rsyslogd",         category: "background_process", nice: 0,  status: "Baseline (Nice 0)" },
+  { pid: 840,  name: "tracker-miner-fs", category: "background_process", nice: 0,  status: "Baseline (Nice 0)" }
 ];
 
 const MATRIX_AFTER_DATA = [
-  { pid: 1105, name: "gcc", category: "build_process", nice: -5, weight: 3121, share: "67.8%", status: "Elevated Priority (Nice -5)" },
-  { pid: 1042, name: "code-server", category: "development_tool", nice: -2, weight: 1677, share: "10.8%", status: "Elevated Priority (Nice -2)" },
-  { pid: 512, name: "rsyslogd", category: "background_process", nice: 10, weight: 110, share: "6.2%", status: "Politely Throttled (Nice +10)" },
-  { pid: 840, name: "tracker-miner-fs", category: "background_process", nice: 15, weight: 36, share: "7.8%", status: "Politely Throttled (Nice +15)" },
-  { pid: 1340, name: "node-worker", category: "development_server", nice: 10, weight: 110, share: "7.4%", status: "Regulated Load (Nice +10)" }
+  { pid: 1105, name: "gcc",              category: "build_process",      nice: -2, status: "Policy Boost (Nice -2)" },
+  { pid: 1042, name: "code-server",      category: "development_tool",   nice: -2, status: "Policy Boost (Nice -2)" },
+  { pid: 1340, name: "node-worker",      category: "development_server", nice: 0,  status: "Policy Baseline (Nice 0)" },
+  { pid: 512,  name: "rsyslogd",         category: "background_process", nice: 10, status: "Policy Throttle (Nice +10)" },
+  { pid: 840,  name: "tracker-miner-fs", category: "background_process", nice: 10, status: "Policy Throttle (Nice +10)" }
 ];
+
+function computeCfsModel(rows) {
+  const enriched = rows.map(row => ({
+    ...row,
+    weight: CFS_WEIGHT_TABLE[String(row.nice)] ?? 1024
+  }));
+  const totalWeight = enriched.reduce((sum, r) => sum + r.weight, 0);
+  enriched.forEach(r => {
+    r.sharePct = totalWeight > 0 ? (r.weight / totalWeight) * 100 : 0;
+  });
+
+  const devWeight = enriched
+    .filter(r => DEV_CATEGORIES.has(r.category))
+    .reduce((sum, r) => sum + r.weight, 0);
+  const bgWeight = totalWeight - devWeight;
+  const devSharePct = totalWeight > 0 ? (devWeight / totalWeight) * 100 : 0;
+  const bgSharePct = totalWeight > 0 ? (bgWeight / totalWeight) * 100 : 0;
+
+  const gcc = enriched.find(r => r.name === "gcc") || enriched[0];
+  const rsyslog = enriched.find(r => r.name === "rsyslogd") || enriched[enriched.length - 1];
+  const gccToBgRatio = rsyslog.weight > 0 ? gcc.weight / rsyslog.weight : 1;
+
+  return {
+    rows: enriched,
+    totalWeight,
+    devWeight,
+    bgWeight,
+    devSharePct,
+    bgSharePct,
+    gcc,
+    rsyslog,
+    gccToBgRatio
+  };
+}
+
+function setGaugeCircle(el, fraction, strokeColor) {
+  if (!el) return;
+  const clamped = Math.max(0, Math.min(1, fraction));
+  el.setAttribute("stroke", strokeColor);
+  el.style.strokeDashoffset = String((GAUGE_CIRCUMFERENCE * (1 - clamped)).toFixed(1));
+}
 
 function setPerformanceMode(mode) {
   currentPerfMode = mode;
   const isBefore = mode === "before";
+  const model = computeCfsModel(isBefore ? MATRIX_BEFORE_DATA : MATRIX_AFTER_DATA);
 
   // Toggle button active classes
   const btnBefore = document.getElementById("perf-btn-before");
@@ -738,12 +785,12 @@ function setPerformanceMode(mode) {
   if (banner && header && desc) {
     if (isBefore) {
       banner.className = "perf-status-banner mode-before";
-      header.innerHTML = '<span style="color: #f87171;">🔴 ACTIVE VIEW: BASELINE (BEFORE OPTIMIZATION)</span>';
-      desc.textContent = "Standard Linux Completely Fair Scheduler (CFS) running without governor intervention. All processes (builds, IDEs, and background daemons) compete equally at default nice 0 (weight 1024). Background indexing and log services consume 66.6% of CPU timeslices, causing severe build bottlenecks and terminal input jitter.";
+      header.innerHTML = '<span style="color: #f87171;">🔴 ACTIVE VIEW: BASELINE (ALL 5 RUNNABLE TASKS AT NICE 0)</span>';
+      desc.textContent = `Standard Linux CFS with all 5 competing tasks at default nice 0 (weight 1024 each, total weight ${model.totalWeight}). Each task receives an equal 20.0% theoretical share (dev workloads: ${model.devSharePct.toFixed(1)}% across 3 tasks; background daemons: ${model.bgSharePct.toFixed(1)}% across 2 tasks).`;
     } else {
       banner.className = "perf-status-banner mode-after";
-      header.innerHTML = '<span style="color: #34d399;">🟢 ACTIVE VIEW: OPTIMIZED (AFTER DEVGOVERNOR ACTIVE)</span>';
-      desc.textContent = "DevGovernor Dynamic CFS Tuning — Developer tools elevated to nice -5 (weight 3121, +205%), while non-interactive background tasks throttled to nice +10 (weight 110, -89%). Developer tasks receive 78.6% of CPU timeslices, reducing compilation time by 34.5% and eliminating interactive input lag.";
+      header.innerHTML = '<span style="color: #34d399;">🟢 ACTIVE VIEW: AFTER module2_governor POLICY RULES</span>';
+      desc.textContent = `Theoretical CFS shares under governor.c apply_policy(): build/dev tools at nice -2 (weight 1586), dev server at nice 0 (weight 1024), background daemons at nice +10 (weight 110). Total weight ${model.totalWeight}: dev share rises to ${model.devSharePct.toFixed(1)}% while background daemons drop to ${model.bgSharePct.toFixed(1)}%.`;
     }
   }
 
@@ -753,153 +800,108 @@ function setPerformanceMode(mode) {
   const matrixLabel = document.getElementById("matrix-mode-label");
 
   if (headerTitle) {
-    headerTitle.textContent = isBefore 
-      ? "📊 Active Performance Gauges: Baseline State (Before DevGovernor)"
-      : "📊 Active Performance Gauges: Governed State (After DevGovernor Active)";
+    headerTitle.textContent = isBefore
+      ? "📊 Theoretical CFS Allocation: Baseline State (All Nice 0)"
+      : "📊 Theoretical CFS Allocation: After governor.c Policy Rules";
   }
   if (badgeMode) {
-    badgeMode.textContent = isBefore ? "State 1: Baseline" : "State 2: Optimized";
+    badgeMode.textContent = isBefore ? "State 1: Baseline" : "State 2: Policy Model";
     badgeMode.className = isBefore ? "badge badge-error" : "badge badge-dev-srv";
   }
   if (matrixLabel) {
-    matrixLabel.textContent = isBefore ? "State 1: Baseline" : "State 2: Optimized";
+    matrixLabel.textContent = isBefore ? "State 1: Baseline" : "State 2: Policy Model";
     matrixLabel.style.color = isBefore ? "#fca5a5" : "#6ee7b7";
   }
 
-  // 1. Gauge: CPU Share
+  // 1. Gauge: Dev Workload Share
   const cCpu = document.getElementById("gauge-circle-cpu");
   const valCpu = document.getElementById("perf-val-cpu");
   const deltaCpu = document.getElementById("perf-delta-cpu");
   const descCpu = document.getElementById("perf-desc-cpu");
   if (cCpu && valCpu && deltaCpu && descCpu) {
-    if (isBefore) {
-      cCpu.setAttribute("stroke", "#ef4444");
-      cCpu.style.strokeDashoffset = "201";
-      valCpu.textContent = "33.4%";
-      valCpu.style.color = "#fca5a5";
-      deltaCpu.textContent = "Baseline (Contention)";
-      deltaCpu.style.background = "rgba(239, 68, 68, 0.2)";
-      deltaCpu.style.color = "#fca5a5";
-      descCpu.textContent = "Developer tasks receive only 1/3 of CPU timeslices under background load.";
-    } else {
-      cCpu.setAttribute("stroke", "#10b981");
-      cCpu.style.strokeDashoffset = "65";
-      valCpu.textContent = "78.6%";
-      valCpu.style.color = "#6ee7b7";
-      deltaCpu.textContent = "+135.3% Core Allocation";
-      deltaCpu.style.background = "rgba(16, 185, 129, 0.2)";
-      deltaCpu.style.color = "#6ee7b7";
-      descCpu.textContent = "CFS allocates nearly 80% of execution time directly to compiler and editor.";
-    }
+    setGaugeCircle(cCpu, model.devSharePct / 100, isBefore ? "#f59e0b" : "#10b981");
+    valCpu.textContent = `${model.devSharePct.toFixed(1)}%`;
+    valCpu.style.color = isBefore ? "#fcd34d" : "#6ee7b7";
+    deltaCpu.textContent = isBefore
+      ? `${model.devWeight} / ${model.totalWeight} (3 Tasks Equal)`
+      : `${model.devWeight} / ${model.totalWeight} (+35.0 pp)`;
+    deltaCpu.style.background = isBefore ? "rgba(245, 158, 11, 0.2)" : "rgba(16, 185, 129, 0.2)";
+    deltaCpu.style.color = isBefore ? "#fcd34d" : "#6ee7b7";
+    descCpu.textContent = "Combined theoretical share for gcc, code-server, and node-worker.";
   }
 
-  // 2. Gauge: Latency
-  const cLat = document.getElementById("gauge-circle-latency");
-  const valLat = document.getElementById("perf-val-latency");
-  const deltaLat = document.getElementById("perf-delta-latency");
-  const descLat = document.getElementById("perf-desc-latency");
-  if (cLat && valLat && deltaLat && descLat) {
-    if (isBefore) {
-      cLat.setAttribute("stroke", "#f59e0b");
-      cLat.style.strokeDashoffset = "54";
-      valLat.textContent = "82 ms";
-      valLat.style.color = "#fcd34d";
-      deltaLat.textContent = "Noticeable Jitter";
-      deltaLat.style.background = "rgba(245, 158, 11, 0.2)";
-      deltaLat.style.color = "#fcd34d";
-      descLat.textContent = "Keystroke buffering and terminal cursor stalls during heavy compilation.";
-    } else {
-      cLat.setAttribute("stroke", "#10b981");
-      cLat.style.strokeDashoffset = "269";
-      valLat.textContent = "11 ms";
-      valLat.style.color = "#6ee7b7";
-      deltaLat.textContent = "-86.6% Input Lag";
-      deltaLat.style.background = "rgba(16, 185, 129, 0.2)";
-      deltaLat.style.color = "#6ee7b7";
-      descLat.textContent = "Sub-15ms interactive typing response — completely imperceptible latency.";
-    }
+  // 2. Gauge: Single gcc vs rsyslogd Weight Ratio (scale up to 15x)
+  const cRatio = document.getElementById("gauge-circle-latency");
+  const valRatio = document.getElementById("perf-val-latency");
+  const deltaRatio = document.getElementById("perf-delta-latency");
+  const descRatio = document.getElementById("perf-desc-latency");
+  if (cRatio && valRatio && deltaRatio && descRatio) {
+    setGaugeCircle(cRatio, model.gccToBgRatio / 15, isBefore ? "#f59e0b" : "#10b981");
+    valRatio.textContent = `${model.gccToBgRatio.toFixed(2)}\u00d7`;
+    valRatio.style.color = isBefore ? "#fcd34d" : "#6ee7b7";
+    deltaRatio.textContent = `${model.gcc.weight} / ${model.rsyslog.weight}${isBefore ? " (Parity)" : " (Favored)"}`;
+    deltaRatio.style.background = isBefore ? "rgba(245, 158, 11, 0.2)" : "rgba(16, 185, 129, 0.2)";
+    deltaRatio.style.color = isBefore ? "#fcd34d" : "#6ee7b7";
+    descRatio.textContent = "Single gcc task weight divided by single rsyslogd task weight.";
   }
 
-  // 3. Gauge: Build Time
+  // 3. Gauge: Single gcc Task Share
   const cBuild = document.getElementById("gauge-circle-build");
   const valBuild = document.getElementById("perf-val-build");
   const deltaBuild = document.getElementById("perf-delta-build");
   const descBuild = document.getElementById("perf-desc-build");
   if (cBuild && valBuild && deltaBuild && descBuild) {
-    if (isBefore) {
-      cBuild.setAttribute("stroke", "#ef4444");
-      cBuild.style.strokeDashoffset = "78";
-      valBuild.textContent = "44.6 s";
-      valBuild.style.color = "#fca5a5";
-      deltaBuild.textContent = "Unoptimized Baseline";
-      deltaBuild.style.background = "rgba(239, 68, 68, 0.2)";
-      deltaBuild.style.color = "#fca5a5";
-      descBuild.textContent = "Heavy C/C++ compilation benchmark (100 files with full optimization).";
-    } else {
-      cBuild.setAttribute("stroke", "#10b981");
-      cBuild.style.strokeDashoffset = "155";
-      valBuild.textContent = "29.2 s";
-      valBuild.style.color = "#6ee7b7";
-      deltaBuild.textContent = "-34.5% Faster (-15.4s)";
-      deltaBuild.style.background = "rgba(16, 185, 129, 0.2)";
-      deltaBuild.style.color = "#6ee7b7";
-      descBuild.textContent = "Compilation finishes 15.4 seconds faster under identical background contention.";
-    }
+    setGaugeCircle(cBuild, model.gcc.sharePct / 100, isBefore ? "#ef4444" : "#10b981");
+    valBuild.textContent = `${model.gcc.sharePct.toFixed(1)}%`;
+    valBuild.style.color = isBefore ? "#fca5a5" : "#6ee7b7";
+    deltaBuild.textContent = `Weight ${model.gcc.weight} / ${model.totalWeight}`;
+    deltaBuild.style.background = isBefore ? "rgba(239, 68, 68, 0.2)" : "rgba(16, 185, 129, 0.2)";
+    deltaBuild.style.color = isBefore ? "#fca5a5" : "#6ee7b7";
+    descBuild.textContent = isBefore
+      ? "Equal 1/5 share for gcc when all 5 tasks run at nice 0."
+      : "Boosted share for gcc (nice -2) under module2_governor policy.";
   }
 
-  // 4. Gauge: Background Contention
+  // 4. Gauge: Background Daemon Share
   const cBg = document.getElementById("gauge-circle-bg");
   const valBg = document.getElementById("perf-val-bg");
   const deltaBg = document.getElementById("perf-delta-bg");
   const descBg = document.getElementById("perf-desc-bg");
   if (cBg && valBg && deltaBg && descBg) {
-    if (isBefore) {
-      cBg.setAttribute("stroke", "#dc2626");
-      cBg.style.strokeDashoffset = "101";
-      valBg.textContent = "66.6%";
-      valBg.style.color = "#f87171";
-      deltaBg.textContent = "High CPU Theft";
-      deltaBg.style.background = "rgba(220, 38, 38, 0.2)";
-      deltaBg.style.color = "#fca5a5";
-      descBg.textContent = "Background indexing, logging, and cron jobs stealing precious cycles.";
-    } else {
-      cBg.setAttribute("stroke", "#06b6d4");
-      cBg.style.strokeDashoffset = "237";
-      valBg.textContent = "21.4%";
-      valBg.style.color = "#38bdf8";
-      deltaBg.textContent = "-67.9% Throttled";
-      deltaBg.style.background = "rgba(6, 182, 212, 0.2)";
-      deltaBg.style.color = "#38bdf8";
-      descBg.textContent = "Background daemons safely deprioritized without terminating their work.";
-    }
+    setGaugeCircle(cBg, model.bgSharePct / 100, isBefore ? "#dc2626" : "#06b6d4");
+    valBg.textContent = `${model.bgSharePct.toFixed(1)}%`;
+    valBg.style.color = isBefore ? "#f87171" : "#38bdf8";
+    deltaBg.textContent = isBefore
+      ? `${model.bgWeight} / ${model.totalWeight} (2 Tasks Equal)`
+      : `${model.bgWeight} / ${model.totalWeight} (-35.0 pp)`;
+    deltaBg.style.background = isBefore ? "rgba(220, 38, 38, 0.2)" : "rgba(6, 182, 212, 0.2)";
+    deltaBg.style.color = isBefore ? "#fca5a5" : "#38bdf8";
+    descBg.textContent = isBefore
+      ? "Combined theoretical share for rsyslogd and tracker-miner-fs."
+      : "Background daemons yield CPU during contention without being killed.";
   }
 
-  // Timeslice bar
+  // Timeslice bar (exact W_i / sum(W) across a 100ms window)
   const segDev = document.getElementById("timeslice-seg-dev");
   const segBg = document.getElementById("timeslice-seg-bg");
   const badgeSplit = document.getElementById("timeslice-split-badge");
   const subtextSplit = document.getElementById("timeslice-subtext");
 
   if (segDev && segBg && badgeSplit && subtextSplit) {
-    if (isBefore) {
-      segDev.style.width = "33.4%";
-      segDev.innerHTML = "<span>Developer (33.4%)</span>";
-      segBg.style.width = "66.6%";
-      segBg.innerHTML = "<span>Background Tasks (66.6%)</span>";
-      badgeSplit.textContent = "Dev: 33.4ms • Background: 66.6ms";
-      subtextSplit.textContent = "In standard CFS, timeslices are split equally across runnable tasks regardless of importance.";
-    } else {
-      segDev.style.width = "78.6%";
-      segDev.innerHTML = "<span>Developer Workloads (78.6%)</span>";
-      segBg.style.width = "21.4%";
-      segBg.innerHTML = "<span>Background (21.4%)</span>";
-      badgeSplit.textContent = "Dev: 78.6ms • Background: 21.4ms";
-      subtextSplit.textContent = "Under DevGovernor, CFS allocates 78.6% of timeslices to developer tasks, eliminating contention.";
-    }
+    const devPct = model.devSharePct.toFixed(1);
+    const bgPct = model.bgSharePct.toFixed(1);
+    segDev.style.width = `${devPct}%`;
+    segDev.innerHTML = `<span>Developer (${devPct}%)</span>`;
+    segBg.style.width = `${bgPct}%`;
+    segBg.innerHTML = model.bgSharePct >= 10 ? `<span>Background (${bgPct}%)</span>` : `<span>${bgPct}%</span>`;
+    badgeSplit.textContent = `Dev: ${devPct}ms \u2022 Background: ${bgPct}ms`;
+    subtextSplit.textContent = isBefore
+      ? "With all 5 tasks at nice 0 (weight 1024), CFS splits the window evenly (20.0ms per task)."
+      : "Exact theoretical split from governor.c policy weights (1586 / 1586 / 1024 / 110 / 110).";
   }
 
   // Render Table
-  renderPerformanceMatrix(isBefore ? MATRIX_BEFORE_DATA : MATRIX_AFTER_DATA);
+  renderPerformanceMatrix(model.rows);
 }
 
 function renderPerformanceMatrix(data) {
@@ -922,14 +924,14 @@ function renderPerformanceMatrix(data) {
         <td>${getCategoryBadge(row.category)}</td>
         <td><span class="nice-pill ${niceClass}">${row.nice}</span></td>
         <td class="mono">${row.weight}</td>
-        <td class="mono" style="font-weight: 700; color: ${isElevated ? '#34d399' : (isThrottled ? '#94a3b8' : '#fca5a5')}">${row.share}</td>
+        <td class="mono" style="font-weight: 700; color: ${isElevated ? '#34d399' : (isThrottled ? '#94a3b8' : '#fca5a5')}">${row.sharePct.toFixed(1)}%</td>
         <td><span style="font-size: 0.78rem; font-weight: 600; color: ${statusColor};">${escapeHtml(row.status)}</span></td>
       </tr>
     `;
   }).join("");
 }
 
-// Live Benchmark Simulation runner
+// Client-side CFS Policy Transition Walkthrough (NOT a live compiler benchmark)
 function runLiveBenchmarkSimulation() {
   const tabBtn = document.querySelector('[data-tab="benchmark-tab"]');
   if (tabBtn) tabBtn.click();
@@ -951,18 +953,20 @@ function startSimulatedBenchmarkRun() {
 
   if (btn) btn.disabled = true;
 
-  // Start in baseline mode
+  const before = computeCfsModel(MATRIX_BEFORE_DATA);
+  const after = computeCfsModel(MATRIX_AFTER_DATA);
+
   setPerformanceMode("before");
   if (logBox) logBox.textContent = "";
 
   const steps = [
-    { p: 15, msg: "[0.0s] Initiating compilation test (make -j4, 100 C99 source files)..." },
-    { p: 30, msg: "[0.8s] Background contention detected: rsyslogd and find / competing at default nice 0." },
-    { p: 45, msg: "[1.5s] System core utilization: 98.4%. Terminal typing jitter spike measured at 82ms." },
-    { p: 60, msg: "[2.2s] DevGovernor Rule Engine triggered: Prioritizing PID 1105 (gcc) to nice -5." },
-    { p: 75, msg: "[2.8s] Deprioritizing background logger PID 512 (rsyslogd) to nice +10 via setpriority()." },
-    { p: 90, msg: "[3.4s] CFS weights updated (3121 vs 110). Developer core timeslice share elevated to 78.6%." },
-    { p: 100, msg: "[4.1s] Compilation SUCCESS! Wall-clock time: 29.2s (vs 44.6s un-governed). Gain: 34.5% faster!" }
+    { p: 15, msg: "[Model Step 1] Loaded 5 runnable tasks at baseline nice 0 (weight 1024 each)." },
+    { p: 30, msg: `[Model Step 2] Baseline total weight = ${before.totalWeight} (dev: ${before.devSharePct.toFixed(1)}%, bg: ${before.bgSharePct.toFixed(1)}%).` },
+    { p: 45, msg: "[Model Step 3] Evaluating governor.c apply_policy() rules against each category..." },
+    { p: 60, msg: "[Model Step 4] Rule match: build_process (gcc) & development_tool (code-server) -> nice -2 (weight 1586)." },
+    { p: 75, msg: "[Model Step 5] Rule match: background_process (rsyslogd, tracker-miner-fs) -> nice +10 (weight 110)." },
+    { p: 90, msg: `[Model Step 6] Policy total weight = ${after.totalWeight} (dev: ${after.devSharePct.toFixed(1)}%, bg: ${after.bgSharePct.toFixed(1)}%).` },
+    { p: 100, msg: `[Done] Theoretical gcc:rsyslogd weight ratio = ${after.gccToBgRatio.toFixed(2)}x. (Run bench/ or docs/testing.md for real timing.)` }
   ];
 
   let currentStep = 0;
@@ -971,12 +975,13 @@ function startSimulatedBenchmarkRun() {
       const step = steps[currentStep];
       if (progressFill) progressFill.style.width = `${step.p}%`;
       if (percentText) percentText.textContent = `${step.p}% Completed`;
-      if (statusText) statusText.textContent = `Status: Running Benchmark (${step.p}%)`;
-      if (logBox) logBox.textContent += step.msg + "\n";
-      logBox.scrollTop = logBox.scrollHeight;
+      if (statusText) statusText.textContent = `Status: Stepping through CFS model (${step.p}%)`;
+      if (logBox) {
+        logBox.textContent += step.msg + "\n";
+        logBox.scrollTop = logBox.scrollHeight;
+      }
 
       if (step.p >= 75) {
-        // Dynamically transition to After view so teacher sees the gauges change live!
         setPerformanceMode("after");
       }
 
@@ -985,9 +990,9 @@ function startSimulatedBenchmarkRun() {
       clearInterval(interval);
       isSimRunning = false;
       if (btn) btn.disabled = false;
-      if (statusText) statusText.textContent = "Status: Benchmark Completed Successfully (Gain: -34.5% Build Time)";
+      if (statusText) statusText.textContent = `Status: Policy Walkthrough Complete (gcc:rsyslogd = ${after.gccToBgRatio.toFixed(2)}x weight ratio)`;
     }
-  }, 600);
+  }, 550);
 }
 
 window.setPerformanceMode = setPerformanceMode;

@@ -16,8 +16,8 @@ CFLAGS  ?= -Wall -Wextra -O2 -std=c99 -D_POSIX_C_SOURCE=200809L
 TARGET   = governor
 SRC      = governor.c
 
-# Root of the project (one level up from this Makefile)
-PROJ_ROOT := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))/../..
+# Root of the project (one level up from module2_governor/)
+PROJ_ROOT := ..
 
 all: $(TARGET)
 

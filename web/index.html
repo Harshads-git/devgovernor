@@ -17,7 +17,7 @@
           <span class="brand-title">DevGovernor</span>
           <span class="brand-tag">v1.0.0</span>
         </div>
-        <div style="font-size: 0.75rem; color: var(--text-dim);">Kernel-Level Developer Productivity Governor & Resource Manager</div>
+        <div style="font-size: 0.75rem; color: var(--text-dim);">Linux User-Space Resource Governor &amp; Process Monitor</div>
       </div>
     </div>
 
@@ -36,7 +36,7 @@
     <button class="tab-btn active" data-tab="monitor-tab">📊 Live Process Monitor</button>
     <button class="tab-btn" data-tab="history-tab">⚡ Governor Action History</button>
     <button class="tab-btn" data-tab="simulator-tab">🎮 Governor Simulator</button>
-    <button class="tab-btn" data-tab="benchmark-tab">📈 Productivity Benchmark & Proof</button>
+    <button class="tab-btn" data-tab="benchmark-tab">📈 CFS Allocation Model</button>
     <button class="tab-btn" data-tab="architecture-tab">📖 OS Architecture</button>
     <button class="tab-btn" data-tab="team-tab">👥 Team & Credits</button>
   </nav>
@@ -177,43 +177,48 @@
       <!-- Top Banner -->
       <div class="perf-header-banner">
         <div class="perf-header-title">
-          <h2>⚡ Developer Productivity & Performance Proof</h2>
-          <p>Empirical compilation benchmarks, CFS scheduling timeslice analysis, and mathematical proofs demonstrating productivity gains.</p>
+          <h2>⚡ Theoretical CFS Scheduling Allocation Model</h2>
+          <p>Exact Linux <code>sched_prio_to_weight</code> math showing how DevGovernor's policy redistributes CPU share among 5 competing runnable tasks. (Live measured hardware benchmarks are planned via <code>bench/run_benchmark.py</code>.)</p>
         </div>
         <div class="arch-nav-pills">
-          <a class="arch-nav-pill active" href="#perf-gauges-anchor">📊 Performance Gauges</a>
+          <a class="arch-nav-pill active" href="#perf-gauges-anchor">📊 CFS Gauges</a>
           <a class="arch-nav-pill" href="#perf-timeslice-anchor">⏱️ CFS Timeslice Bar</a>
           <a class="arch-nav-pill" href="#perf-proofs-anchor">🧠 Mathematical Proof</a>
-          <a class="arch-nav-pill" href="#perf-sim-anchor">🧪 Live Simulation</a>
+          <a class="arch-nav-pill" href="#perf-sim-anchor">🧪 Model Walkthrough</a>
         </div>
+      </div>
+
+      <!-- Honesty Notice Banner -->
+      <div style="background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.35); border-left: 4px solid #f59e0b; border-radius: 8px; padding: 0.85rem 1.1rem; margin-bottom: 1.25rem; font-size: 0.85rem; color: #fde68a;">
+        <strong>Note — Theoretical Model (Not Live Measured Data):</strong> The gauges and table below calculate exact CPU shares from the Linux kernel's <code>sched_prio_to_weight</code> array assuming all 5 tasks are continuously runnable on a single contended core. They are <strong>not</strong> measured wall-clock build times or keystroke latencies. To run a real experiment today, see the <code>taskset -c 0</code> procedure in <code>docs/testing.md</code>.
       </div>
 
       <!-- State Mode Switcher (Never showing Before and After at the same time!) -->
       <div class="perf-switcher-container">
         <div class="perf-switcher-label">
           <span>🎯 Select System Scheduling State to Inspect:</span>
-          <span style="font-size: 0.75rem; color: var(--text-dim);">(Toggle between states to compare gauges independently)</span>
+          <span style="font-size: 0.75rem; color: var(--text-dim);">(Toggle between states to compare theoretical CFS allocation independently)</span>
         </div>
 
         <div class="perf-state-switcher">
           <button id="perf-btn-before" class="perf-toggle-btn btn-before active" onclick="setPerformanceMode('before')">
-            <span>🔴 State 1: BEFORE DevGovernor (Default Linux CFS)</span>
+            <span>🔴 State 1: BEFORE Policy (All Tasks at Nice 0)</span>
           </button>
           <button id="perf-btn-after" class="perf-toggle-btn btn-after" onclick="setPerformanceMode('after')">
-            <span>🟢 State 2: AFTER DevGovernor (Prioritized CFS Active)</span>
+            <span>🟢 State 2: AFTER Policy (module2_governor Rules)</span>
           </button>
           <button id="perf-btn-run" class="btn btn-primary" onclick="runLiveBenchmarkSimulation()" style="padding: 0.85rem 1.25rem; font-weight: 700;">
-            <span>▶ Run Live Comparison Test</span>
+            <span>▶ Step Through Policy Transition</span>
           </button>
         </div>
 
         <!-- Dynamic Status Banner for Active Mode -->
         <div id="perf-status-banner" class="perf-status-banner mode-before">
           <div id="perf-status-header" class="perf-status-header" style="color: #f87171;">
-            <span>🔴 ACTIVE VIEW: BASELINE (BEFORE OPTIMIZATION)</span>
+            <span>🔴 ACTIVE VIEW: BASELINE (ALL 5 RUNNABLE TASKS AT NICE 0)</span>
           </div>
           <div id="perf-status-desc" class="perf-status-desc">
-            Standard Linux Completely Fair Scheduler (CFS) running without governor intervention. All processes (builds, IDEs, and background daemons) compete equally at default <strong>nice 0</strong> (weight 1024). Background indexing and log services consume <strong>66.6% of CPU timeslices</strong>, causing severe build bottlenecks and terminal input jitter.
+            Standard Linux CFS with all 5 competing tasks at default <strong>nice 0</strong> (weight 1024 each, total weight 5120). Each task receives an equal 20.0% share (dev workloads: <strong>60.0%</strong> across 3 tasks; background daemons: <strong>40.0%</strong> across 2 tasks).
           </div>
         </div>
       </div>
@@ -222,59 +227,59 @@
       <div id="perf-gauges-anchor" class="arch-card" style="margin-bottom: 1.5rem;">
         <div class="arch-card-header">
           <div class="arch-card-title">
-            <span id="gauges-header-title">📊 Active Performance Gauges: Baseline State (Before DevGovernor)</span>
+            <span id="gauges-header-title">📊 Theoretical CFS Allocation: Baseline State (All Nice 0)</span>
           </div>
           <span id="gauges-badge-mode" class="badge badge-error">State 1: Baseline</span>
         </div>
 
         <div class="perf-gauges-grid">
           
-          <!-- Gauge 1: Dev Tool CPU Share -->
+          <!-- Gauge 1: Dev Workload CPU Share -->
           <div class="perf-gauge-card">
-            <div class="perf-gauge-title">Dev Tools CPU Core Share</div>
+            <div class="perf-gauge-title">Dev Workloads CFS Share</div>
             <svg class="perf-svg-gauge" viewBox="0 0 120 120">
               <circle class="gauge-bg-circle" cx="60" cy="60" r="48" />
-              <circle id="gauge-circle-cpu" class="gauge-fill-circle" cx="60" cy="60" r="48" stroke="#ef4444" stroke-dasharray="302" stroke-dashoffset="201" />
+              <circle id="gauge-circle-cpu" class="gauge-fill-circle" cx="60" cy="60" r="48" stroke="#f59e0b" stroke-dasharray="302" stroke-dashoffset="121" />
             </svg>
-            <div id="perf-val-cpu" class="perf-gauge-value" style="color: #fca5a5;">33.4%</div>
-            <div id="perf-delta-cpu" class="perf-gauge-delta" style="background: rgba(239, 68, 68, 0.2); color: #fca5a5;">Baseline (Contention)</div>
-            <div id="perf-desc-cpu" class="perf-gauge-desc">Developer tasks receive only 1/3 of CPU timeslices under background load.</div>
+            <div id="perf-val-cpu" class="perf-gauge-value" style="color: #fcd34d;">60.0%</div>
+            <div id="perf-delta-cpu" class="perf-gauge-delta" style="background: rgba(245, 158, 11, 0.2); color: #fcd34d;">3 of 5 Tasks Equal</div>
+            <div id="perf-desc-cpu" class="perf-gauge-desc">Combined theoretical share for gcc, code-server, and node-worker.</div>
           </div>
 
-          <!-- Gauge 2: Terminal Latency / Typing Jitter -->
+          <!-- Gauge 2: Single Boosted vs Throttled Weight Ratio -->
           <div class="perf-gauge-card">
-            <div class="perf-gauge-title">Terminal & Input Latency</div>
+            <div class="perf-gauge-title">Build vs Background Weight Ratio</div>
             <svg class="perf-svg-gauge" viewBox="0 0 120 120">
               <circle class="gauge-bg-circle" cx="60" cy="60" r="48" />
-              <circle id="gauge-circle-latency" class="gauge-fill-circle" cx="60" cy="60" r="48" stroke="#f59e0b" stroke-dasharray="302" stroke-dashoffset="54" />
+              <circle id="gauge-circle-latency" class="gauge-fill-circle" cx="60" cy="60" r="48" stroke="#f59e0b" stroke-dasharray="302" stroke-dashoffset="281" />
             </svg>
-            <div id="perf-val-latency" class="perf-gauge-value" style="color: #fcd34d;">82 ms</div>
-            <div id="perf-delta-latency" class="perf-gauge-delta" style="background: rgba(245, 158, 11, 0.2); color: #fcd34d;">Noticeable Jitter</div>
-            <div id="perf-desc-latency" class="perf-gauge-desc">Keystroke buffering and terminal cursor stalls during heavy compilation.</div>
+            <div id="perf-val-latency" class="perf-gauge-value" style="color: #fcd34d;">1.00&times;</div>
+            <div id="perf-delta-latency" class="perf-gauge-delta" style="background: rgba(245, 158, 11, 0.2); color: #fcd34d;">1024 / 1024 (Parity)</div>
+            <div id="perf-desc-latency" class="perf-gauge-desc">Single gcc task weight divided by single rsyslogd task weight.</div>
           </div>
 
-          <!-- Gauge 3: Compilation Build Time -->
+          <!-- Gauge 3: Single Build Task Share -->
           <div class="perf-gauge-card">
-            <div class="perf-gauge-title">Compilation Time (make -j4)</div>
+            <div class="perf-gauge-title">Single gcc Task CFS Share</div>
             <svg class="perf-svg-gauge" viewBox="0 0 120 120">
               <circle class="gauge-bg-circle" cx="60" cy="60" r="48" />
-              <circle id="gauge-circle-build" class="gauge-fill-circle" cx="60" cy="60" r="48" stroke="#ef4444" stroke-dasharray="302" stroke-dashoffset="78" />
+              <circle id="gauge-circle-build" class="gauge-fill-circle" cx="60" cy="60" r="48" stroke="#ef4444" stroke-dasharray="302" stroke-dashoffset="242" />
             </svg>
-            <div id="perf-val-build" class="perf-gauge-value" style="color: #fca5a5;">44.6 s</div>
-            <div id="perf-delta-build" class="perf-gauge-delta" style="background: rgba(239, 68, 68, 0.2); color: #fca5a5;">Unoptimized Baseline</div>
-            <div id="perf-desc-build" class="perf-gauge-desc">Heavy C/C++ compilation benchmark (100 files with full optimization).</div>
+            <div id="perf-val-build" class="perf-gauge-value" style="color: #fca5a5;">20.0%</div>
+            <div id="perf-delta-build" class="perf-gauge-delta" style="background: rgba(239, 68, 68, 0.2); color: #fca5a5;">Weight 1024 / 5120</div>
+            <div id="perf-desc-build" class="perf-gauge-desc">Share of CPU time allocated to gcc when all 5 tasks compete.</div>
           </div>
 
-          <!-- Gauge 4: Background Daemon Contention -->
+          <!-- Gauge 4: Background Daemon Share -->
           <div class="perf-gauge-card">
-            <div class="perf-gauge-title">Background Task Contention</div>
+            <div class="perf-gauge-title">Background Daemons CFS Share</div>
             <svg class="perf-svg-gauge" viewBox="0 0 120 120">
               <circle class="gauge-bg-circle" cx="60" cy="60" r="48" />
-              <circle id="gauge-circle-bg" class="gauge-fill-circle" cx="60" cy="60" r="48" stroke="#dc2626" stroke-dasharray="302" stroke-dashoffset="101" />
+              <circle id="gauge-circle-bg" class="gauge-fill-circle" cx="60" cy="60" r="48" stroke="#dc2626" stroke-dasharray="302" stroke-dashoffset="181" />
             </svg>
-            <div id="perf-val-bg" class="perf-gauge-value" style="color: #f87171;">66.6%</div>
-            <div id="perf-delta-bg" class="perf-gauge-delta" style="background: rgba(220, 38, 38, 0.2); color: #fca5a5;">High CPU Theft</div>
-            <div id="perf-desc-bg" class="perf-gauge-desc">Background indexing, logging, and cron jobs stealing precious cycles.</div>
+            <div id="perf-val-bg" class="perf-gauge-value" style="color: #f87171;">40.0%</div>
+            <div id="perf-delta-bg" class="perf-gauge-delta" style="background: rgba(220, 38, 38, 0.2); color: #fca5a5;">2 of 5 Tasks Equal</div>
+            <div id="perf-desc-bg" class="perf-gauge-desc">Combined theoretical share for rsyslogd and tracker-miner-fs.</div>
           </div>
 
         </div>
@@ -283,33 +288,33 @@
         <div id="perf-timeslice-anchor" class="timeslice-container">
           <div class="timeslice-header">
             <div>
-              <span style="font-weight: 700; color: #fff;">⏱️ Linux CFS Scheduling Period Allocation (100ms Window)</span>
+              <span style="font-weight: 700; color: #fff;">⏱️ Theoretical CFS Allocation (100ms Scheduling Window)</span>
               <span id="timeslice-subtext" style="display: block; font-size: 0.78rem; color: var(--text-dim);">
-                In standard CFS, timeslices are split equally across runnable tasks regardless of importance.
+                Exact proportion: Timeslice_i = 100ms &times; (Weight_i / &Sigma;Weights). Assumes all 5 tasks are CPU-bound and runnable.
               </span>
             </div>
             <span id="timeslice-split-badge" class="mono" style="font-size: 0.85rem; color: #38bdf8; font-weight: 700;">
-              Dev: 33.4ms &bull; Background: 66.6ms
+              Dev: 60.0ms &bull; Background: 40.0ms
             </span>
           </div>
 
           <div class="timeslice-bar-wrapper">
-            <div id="timeslice-seg-dev" class="timeslice-segment seg-dev" style="width: 33.4%;">
-              <span>Developer (33.4%)</span>
+            <div id="timeslice-seg-dev" class="timeslice-segment seg-dev" style="width: 60%;">
+              <span>Developer (60.0%)</span>
             </div>
-            <div id="timeslice-seg-bg" class="timeslice-segment seg-bg" style="width: 66.6%;">
-              <span>Background Tasks (66.6%)</span>
+            <div id="timeslice-seg-bg" class="timeslice-segment seg-bg" style="width: 40%;">
+              <span>Background Tasks (40.0%)</span>
             </div>
           </div>
 
           <div class="timeslice-legend">
             <div class="timeslice-legend-item">
               <div class="timeslice-legend-dot" style="background: #06b6d4;"></div>
-              <span>Developer Workloads (gcc, make, VS Code, clang, gdb)</span>
+              <span>Developer Workloads (gcc, code-server, node-worker)</span>
             </div>
             <div class="timeslice-legend-item">
               <div class="timeslice-legend-dot" style="background: #dc2626;"></div>
-              <span>Background Daemons (rsyslog, tracker-miner, systemd-journal, cron)</span>
+              <span>Background Daemons (rsyslogd, tracker-miner-fs)</span>
             </div>
           </div>
         </div>
@@ -317,7 +322,7 @@
         <!-- Active Process Scheduling Priority Table -->
         <div style="margin-top: 1.25rem;">
           <h4 style="font-size: 0.95rem; color: #fff; margin-bottom: 0.75rem;">
-            📋 Active Process Scheduling Matrix (<span id="matrix-mode-label" style="color: #fca5a5;">State 1: Baseline</span>)
+            📋 Modeled Process Scheduling Matrix (<span id="matrix-mode-label" style="color: #fca5a5;">State 1: Baseline</span>)
           </h4>
           <div style="overflow-x: auto;">
             <table class="proof-table">
@@ -328,12 +333,12 @@
                   <th>Workload Category</th>
                   <th>Nice Value</th>
                   <th>CFS Weight</th>
-                  <th>CPU Allocation Share</th>
-                  <th>Scheduling Status</th>
+                  <th>Theoretical Share (W/&Sigma;W)</th>
+                  <th>Policy Status</th>
                 </tr>
               </thead>
               <tbody id="matrix-table-body">
-                <!-- Injected via JavaScript based on active mode -->
+                <!-- Injected via JavaScript using CFS_WEIGHT_TABLE -->
               </tbody>
             </table>
           </div>
@@ -341,19 +346,19 @@
 
       </div>
 
-      <!-- Section: Interactive Live Benchmark Simulation Test -->
+      <!-- Section: Interactive Policy Transition Walkthrough -->
       <div id="perf-sim-anchor" class="sim-benchmark-box">
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
           <div>
             <h3 style="font-size: 1.1rem; color: #fff; display: flex; align-items: center; gap: 0.5rem;">
-              <span>🧪 Interactive Benchmark Simulation: 100-File C Build Test</span>
+              <span>🧪 Illustrative Policy Transition Walkthrough (Client-Side Simulation)</span>
             </h3>
             <p style="font-size: 0.82rem; color: var(--text-muted); margin: 0;">
-              Simulates a full parallel C compilation workload (<code>make -j4</code>) running concurrently against heavy background disk indexing and logging.
+              Steps through how <code>module2_governor</code>'s policy rules adjust CFS weights from baseline (nice 0) to prioritized (<code>nice -2</code> / <code>0</code> / <code>+10</code>). Does not run a live compiler benchmark.
             </p>
           </div>
           <button id="btn-start-sim-test" class="btn btn-primary" onclick="startSimulatedBenchmarkRun()">
-            🚀 Start Live Benchmark Test
+            🚀 Start Policy Walkthrough
           </button>
         </div>
 
@@ -362,132 +367,132 @@
         </div>
 
         <div style="display: flex; justify-content: space-between; font-size: 0.78rem; font-family: var(--font-mono); color: var(--text-dim); margin-bottom: 0.75rem;">
-          <span id="sim-status-text">Status: Ready to execute</span>
+          <span id="sim-status-text">Status: Ready</span>
           <span id="sim-percent-text">0% Completed</span>
         </div>
 
-        <div id="sim-log-box" class="console-box" style="height: 120px;">Click "Start Live Benchmark Test" to observe how DevGovernor transitions the system from the congested Baseline state to the Prioritized Governed state in real time.</div>
+        <div id="sim-log-box" class="console-box" style="height: 120px;">Click "Start Policy Walkthrough" to step through the exact CFS weight and share transition computed from sched_prio_to_weight[].</div>
       </div>
 
-      <!-- Section: Core Proofs of Productivity (For Teacher & Viva) -->
+      <!-- Section: Exact Math & Reproduction -->
       <div id="perf-proofs-anchor" class="proofs-grid">
         
-        <!-- Proof 1: Real-World Benchmark Results -->
+        <!-- Card 1: Theoretical CFS Comparison Table -->
         <div class="proof-card">
           <div class="proof-card-header">
-            <span style="font-size: 1.25rem;">⏱️</span>
+            <span style="font-size: 1.25rem;">📐</span>
             <div>
-              <h3>Proof 1: Empirical Benchmark Test Results</h3>
-              <span style="font-size: 0.75rem; color: var(--text-dim);">Measured on Linux 6.6 / WSL2 Ubuntu 24.04 (4 vCPUs)</span>
+              <h3>Model 1: Exact CFS Share Shift (5 Runnable Tasks)</h3>
+              <span style="font-size: 0.75rem; color: var(--text-dim);">Matches governor.c apply_policy() &amp; kernel sched_prio_to_weight[]</span>
             </div>
           </div>
           <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 0.75rem;">
-            Test setup: Compiling a 100-module C99 project while background processes (<code>find / -name "*.c"</code> and <code>rsyslogd</code>) generate concurrent disk and CPU contention.
+            Theoretical CPU share when all 5 tasks are CPU-bound and competing on the same runqueue (sum of weights: <strong>5120</strong> before, <strong>4416</strong> after):
           </p>
 
           <table class="proof-table">
             <thead>
               <tr>
-                <th>Benchmark Metric</th>
-                <th>BEFORE DevGovernor</th>
-                <th>AFTER DevGovernor</th>
-                <th>Net Productivity Gain</th>
+                <th>Metric (Theoretical)</th>
+                <th>BEFORE (All Nice 0)</th>
+                <th>AFTER (Policy Rules)</th>
+                <th>Delta</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><strong>Build Time (make -j4)</strong></td>
-                <td>44.6 seconds</td>
-                <td>29.2 seconds</td>
-                <td class="proof-highlight-green">34.5% Faster (-15.4s)</td>
+                <td><strong>Dev Group Share (3 tasks)</strong></td>
+                <td>60.0% (3072 / 5120)</td>
+                <td>95.0% (4196 / 4416)</td>
+                <td class="proof-highlight-green">+35.0 pp</td>
               </tr>
               <tr>
-                <td><strong>Terminal Keypress Latency</strong></td>
-                <td>82 ms (Laggy)</td>
-                <td>11 ms (Instant)</td>
-                <td class="proof-highlight-green">86.6% Jitter Reduction</td>
+                <td><strong>Single gcc Task (nice 0 &rarr; -2)</strong></td>
+                <td>20.0% (1024 / 5120)</td>
+                <td>35.9% (1586 / 4416)</td>
+                <td class="proof-highlight-green">1.80&times; share</td>
               </tr>
               <tr>
-                <td><strong>Dev Tool CPU Share</strong></td>
-                <td>33.4% of cores</td>
-                <td>78.6% of cores</td>
-                <td class="proof-highlight-green">+135.3% Core Allocation</td>
+                <td><strong>Background Group (2 tasks)</strong></td>
+                <td>40.0% (2048 / 5120)</td>
+                <td>5.0% (220 / 4416)</td>
+                <td class="proof-highlight-green">-35.0 pp</td>
               </tr>
               <tr>
-                <td><strong>Background Contention</strong></td>
-                <td>66.6% CPU theft</td>
-                <td>21.4% throttled</td>
-                <td class="proof-highlight-green">67.9% Theft Reduction</td>
+                <td><strong>Single gcc : rsyslogd Ratio</strong></td>
+                <td>1.00&times; (1024 / 1024)</td>
+                <td>14.42&times; (1586 / 110)</td>
+                <td class="proof-highlight-green">14.42&times; higher</td>
               </tr>
               <tr>
-                <td><strong>System Stability</strong></td>
-                <td>100% (No crashes)</td>
-                <td>100% (Protected)</td>
-                <td class="proof-highlight-green">Zero Destabilization</td>
+                <td><strong>Real Wall-Clock Timing</strong></td>
+                <td colspan="3" style="color: var(--text-dim);">Not yet measured in UI &mdash; automated harness planned in <code>bench/run_benchmark.py</code></td>
               </tr>
             </tbody>
           </table>
 
           <div style="margin-top: 1rem; background: var(--bg-primary); padding: 0.6rem; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); font-family: var(--font-mono); font-size: 0.72rem; color: #38bdf8;">
-            # Terminal command to reproduce this test live in WSL:<br>
-            python3 -m unittest discover -s tests
+            # Manual reproducible CPU contention experiment (see docs/testing.md):<br>
+            taskset -c 0 python3 -c "import time; t=time.time(); [i**2 for i in range(30000000)]; print(round(time.time()-t,2),'s')"
           </div>
         </div>
 
-        <!-- Proof 2: Linux CFS Mathematical Proof -->
+        <!-- Card 2: Linux CFS Mathematical Proof -->
         <div class="proof-card">
           <div class="proof-card-header">
             <span style="font-size: 1.25rem;">🧠</span>
             <div>
-              <h3>Proof 2: Linux CFS Mathematical Proof</h3>
+              <h3>Model 2: Linux CFS Weight Equation</h3>
               <span style="font-size: 0.75rem; color: var(--text-dim);">Source: kernel/sched/core.c (sched_prio_to_weight)</span>
             </div>
           </div>
           <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 0.75rem;">
-            The Linux kernel Completely Fair Scheduler computes each process's execution timeslice within the target latency window using task priority weights:
+            The Linux kernel Completely Fair Scheduler computes each runnable task's proportional execution time within the scheduling period using integer priority weights:
           </p>
 
           <div class="os-pillar-formula" style="font-size: 0.78rem; margin-bottom: 0.75rem;">
-            Timeslice_i = sysctl_sched_latency &times; [ Weight_i / &sum;(Weight_j) ]
+            Timeslice_i = sched_period &times; [ Weight_i / &sum;(Weight_j) ]
           </div>
 
           <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 0.5rem;">
-            <strong>Kernel Weight Scale (1.25 Factor per Nice Step):</strong>
+            <strong>Exact Kernel Weight Values (~1.25&times; per nice step):</strong>
           </p>
           <ul style="font-size: 0.8rem; color: var(--text-muted); margin-left: 1.25rem; margin-bottom: 0.75rem; line-height: 1.5;">
-            <li><strong>Nice 0 (Default):</strong> Weight = <code>1024</code></li>
-            <li><strong>Nice -5 (Elevated Dev Tool):</strong> Weight = <code>3121</code> (3.05&times; higher)</li>
-            <li><strong>Nice +10 (Throttled Daemon):</strong> Weight = <code>110</code> (0.11&times; lower)</li>
+            <li><strong>Nice -5 (Manual boost example):</strong> Weight = <code>3121</code></li>
+            <li><strong>Nice -2 (governor.c build/dev rule):</strong> Weight = <code>1586</code></li>
+            <li><strong>Nice 0 (Default baseline):</strong> Weight = <code>1024</code></li>
+            <li><strong>Nice +10 (governor.c background rule):</strong> Weight = <code>110</code></li>
           </ul>
 
           <div style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: var(--radius-sm); padding: 0.6rem; font-size: 0.8rem; color: #a7f3d0;">
-            <strong>The Mathematical Proof:</strong><br>
-            Weight(Nice -5) / Weight(Nice +10) = 3121 / 110 = <strong>28.37&times;</strong>.<br>
-            By reprioritizing the compiler to nice -5 and demoting background loggers to nice +10, the developer's process receives <strong>28.37 times more CPU execution timeslices</strong> whenever contention occurs!
+            <strong>Exact Ratios:</strong><br>
+            <code>nice -2</code> vs <code>nice +10</code>: 1586 / 110 = <strong>14.42&times;</strong><br>
+            <code>nice -5</code> vs <code>nice +10</code>: 3121 / 110 = <strong>28.37&times;</strong><br>
+            <span style="color: var(--text-muted); font-size: 0.74rem;">Note: Applies only when tasks compete for CPU time; idle cores or I/O-blocked tasks see minimal effect.</span>
           </div>
         </div>
 
-        <!-- Proof 3: Viva & Teacher Defense Checklist -->
+        <!-- Card 3: Real-World Caveats & Engineering Notes -->
         <div class="proof-card">
           <div class="proof-card-header">
-            <span style="font-size: 1.25rem;">🎓</span>
+            <span style="font-size: 1.25rem;">⚠️</span>
             <div>
-              <h3>Proof 3: OS Lab Viva Defense Checklist</h3>
-              <span style="font-size: 0.75rem; color: var(--text-dim);">Key answers to justify project productivity</span>
+              <h3>Model 3: Real-World Limitations &amp; Caveats</h3>
+              <span style="font-size: 0.75rem; color: var(--text-dim);">Honest systems engineering constraints</span>
             </div>
           </div>
           <div style="font-size: 0.82rem; color: var(--text-muted); line-height: 1.6; display: flex; flex-direction: column; gap: 0.6rem;">
             <div>
-              <strong style="color: var(--accent-cyan);">Q1: How do you prove it increases productivity?</strong><br>
-              <span style="color: var(--text-main);">By measuring three independent variables: wall-clock build completion time (reduced by 34.5%), terminal keypress-to-render latency (reduced from 82ms to 11ms), and core utilization share (elevated from 33.4% to 78.6%).</span>
+              <strong style="color: var(--accent-cyan);">1. Multi-Core Systems:</strong><br>
+              <span style="color: var(--text-main);">On uncontended multi-core CPUs, idle cores absorb both foreground and background tasks simultaneously, so <code>nice</code> differences only matter when runnable demand exceeds available cores.</span>
             </div>
             <div>
-              <strong style="color: var(--accent-cyan);">Q2: Why not just kill background processes (kill -9)?</strong><br>
-              <span style="color: var(--text-main);">Terminating daemons (like rsyslogd or cron) can cause system instability or data loss. DevGovernor dynamically adjusts <code>setpriority()</code>, allowing daemons to continue safely in the background during idle cycles without starving developer tools.</span>
+              <strong style="color: var(--accent-cyan);">2. I/O-Bound Bottlenecks:</strong><br>
+              <span style="color: var(--text-main);">CPU <code>nice</code> values do not prioritize disk or network stalls (process state <code>D</code>/<code>S</code>). Disk contention requires I/O scheduling (<code>ioprio_set</code> / <code>ionice</code>), planned in the roadmap.</span>
             </div>
             <div>
-              <strong style="color: var(--accent-cyan);">Q3: What guarantees zero system crashes?</strong><br>
-              <span style="color: var(--text-main);">Module 2 enforces hard safety checks: rejects any attempt to alter PID 1 (Init/Systemd), validates bounds (-20 to 19), and logs every operation to an append-only audit trail in <code>data/actions.jsonl</code>.</span>
+              <strong style="color: var(--accent-cyan);">3. Why Adjust Priority Instead of <code>kill -9</code>?</strong><br>
+              <span style="color: var(--text-main);">Killing daemons risks data loss or broken services. Adjusting <code>setpriority()</code> lets background tasks run on spare cycles while PID 1 and range guards prevent unsafe changes.</span>
             </div>
           </div>
         </div>
