@@ -62,24 +62,52 @@ typedef struct {
     int nice_value;
     double memory_mb;
     int memory_available;     /* 1 if RSS was readable, 0 otherwise */
-    unsigned long utime;      /* user mode CPU ticks */
-    unsigned long stime;      /* kernel mode CPU ticks */
+    unsigned long utime;      /* user mode CPU ticks (stat field 14) */
+    unsigned long stime;      /* kernel mode CPU ticks (stat field 15) */
+    long num_threads;         /* thread count (stat field 20) */
+    int threads_available;    /* 1 if num_threads was readable */
+    unsigned long long starttime; /* boot-relative start ticks (stat field 22) */
+    int starttime_available;  /* 1 if starttime was readable (PID reuse guard) */
     double cpu_percent;
     int cpu_available;        /* 1 if CPU delta was calculated, 0 otherwise */
     char workload_category[32];
 } ProcessInfo;
 
+static int matches_exact_list(const char *lower, const char *const *names) {
+    for (int i = 0; names[i] != NULL; i++) {
+        if (strcmp(lower, names[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Match exact name or versioned/delimited variant (e.g. gcc-13, python3.12, code-server)
+ * without triggering false substring collisions like "as" in "bash" or "ld" in "journald". */
+static int matches_prefix_list(const char *lower, const char *const *prefixes) {
+    for (int i = 0; prefixes[i] != NULL; i++) {
+        size_t len = strlen(prefixes[i]);
+        if (strncmp(lower, prefixes[i], len) == 0) {
+            unsigned char next = (unsigned char)lower[len];
+            if (next == '\0' || next == '-' || next == '.' || next == '_' ||
+                next == '+' || isdigit(next)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 /* Heuristic Workload Classifier
- * Transparently tags processes based on executable name patterns.
- * Note for Viva: This is a heuristic classification, not a kernel-level guarantee.
+ * Uses exact-token and versioned-prefix matching instead of raw strstr() to avoid
+ * substring collisions (e.g. "as" matching "bash", "ld" matching "systemd-journald",
+ * "go" matching "google-chrome", or "code" matching "codec").
+ * Note: This is a transparent heuristic classification, not a kernel-level guarantee.
  */
 static void classify_workload(const char *name, char *category_out, size_t out_len) {
-    if (!name || strlen(name) == 0) {
+    if (!name || name[0] == '\0') {
         snprintf(category_out, out_len, "system_or_unknown");
         return;
     }
 
-    /* Convert to lowercase for case-insensitive matching */
     char lower[MAX_NAME_LEN];
     size_t i = 0;
     for (; name[i] && i < sizeof(lower) - 1; i++) {
@@ -87,49 +115,73 @@ static void classify_workload(const char *name, char *category_out, size_t out_l
     }
     lower[i] = '\0';
 
-    /* 1. Build Processes */
-    if (strstr(lower, "make") || strstr(lower, "ninja") ||
-        strstr(lower, "gcc") || strstr(lower, "g++") ||
-        strstr(lower, "clang") || strstr(lower, "cmake") ||
-        strstr(lower, "gradle") || strstr(lower, "mvn") ||
-        strstr(lower, "rustc") || strstr(lower, "ld") ||
-        strstr(lower, "as") || strstr(lower, "cc1")) {
+    /* 1. Build Processes (compilers, linkers, assemblers, build runners) */
+    static const char *const build_exact[] = {
+        "as", "ld", "ar", "nm", "ranlib", "objdump", "strip",
+        "cc", "c++", "cc1", "cc1plus", "collect2", "cpp",
+        "make", "gmake", "cmake", "ninja", "meson", "bazel",
+        "gradle", "mvn", "rustc", "javac", "tsc", "esbuild",
+        "cargo", "lld", "gold", NULL
+    };
+    static const char *const build_prefixes[] = {
+        "gcc", "g++", "clang", "ld", "make", "cmake", "ninja",
+        "rustc", "cargo", "cc1", NULL
+    };
+    /* Note: clangd is an interactive language server, not a build job */
+    if (strcmp(lower, "clangd") != 0 &&
+        (matches_exact_list(lower, build_exact) ||
+         matches_prefix_list(lower, build_prefixes))) {
         snprintf(category_out, out_len, "build_process");
         return;
     }
 
     /* 2. Development Servers and Runtimes */
-    if (strstr(lower, "node") || strstr(lower, "python") ||
-        strstr(lower, "uvicorn") || strstr(lower, "gunicorn") ||
-        strstr(lower, "flask") || strstr(lower, "django") ||
-        strstr(lower, "ruby") || strstr(lower, "rails") ||
-        strstr(lower, "java") || strstr(lower, "go") ||
-        strstr(lower, "cargo") || strstr(lower, "vite") ||
-        strstr(lower, "webpack")) {
+    static const char *const server_exact[] = {
+        "node", "nodejs", "deno", "bun", "uvicorn", "gunicorn",
+        "flask", "django", "ruby", "rails", "java", "go",
+        "vite", "webpack", "next", "nuxt", "nodemon", "tsserver",
+        "pytest", NULL
+    };
+    static const char *const server_prefixes[] = {
+        "python", "node", "uvicorn", "gunicorn", "ruby", "java",
+        "go", "vite", "webpack", "php", NULL
+    };
+    if (matches_exact_list(lower, server_exact) ||
+        matches_prefix_list(lower, server_prefixes)) {
         snprintf(category_out, out_len, "development_server");
         return;
     }
 
     /* 3. Development Tools and Interactive Editors/Shells */
-    if (strstr(lower, "code") || strstr(lower, "cursor") ||
-        strstr(lower, "copilot") ||
-        strstr(lower, "nvim") || strstr(lower, "vim") ||
-        strstr(lower, "emacs") || strstr(lower, "git") ||
-        strstr(lower, "gdb") || strstr(lower, "lldb") ||
-        strstr(lower, "valgrind") || strstr(lower, "strace") ||
-        strstr(lower, "bash") || strstr(lower, "zsh") ||
-        strstr(lower, "fish") || strstr(lower, "tmux") ||
-        strstr(lower, "screen")) {
+    static const char *const tool_exact[] = {
+        "code", "vscode", "cursor", "clangd", "nvim", "vim", "vi",
+        "emacs", "nano", "git", "gdb", "lldb", "valgrind", "strace",
+        "bash", "zsh", "fish", "sh", "dash", "ash", "tmux", "screen",
+        "htop", "top", NULL
+    };
+    static const char *const tool_prefixes[] = {
+        "code", "vscode", "cursor", "copilot", "nvim", "vim",
+        "emacs", "git", "gdb", "lldb", "bash", "zsh", "fish", NULL
+    };
+    if (matches_exact_list(lower, tool_exact) ||
+        matches_prefix_list(lower, tool_prefixes)) {
         snprintf(category_out, out_len, "development_tool");
         return;
     }
 
     /* 4. Background and Daemon Services */
-    if (strstr(lower, "systemd") || strstr(lower, "cron") ||
-        strstr(lower, "rsyslog") || strstr(lower, "dbus") ||
-        strstr(lower, "snapd") || strstr(lower, "sshd") ||
-        strstr(lower, "pulseaudio") || strstr(lower, "pipewire") ||
-        strstr(lower, "sleep") || strstr(lower, "wsl")) {
+    static const char *const bg_exact[] = {
+        "systemd", "init", "cron", "crond", "rsyslogd", "dbus-daemon",
+        "snapd", "sshd", "pulseaudio", "pipewire", "sleep",
+        "wslservice", "agetty", "unattended-upgr", "tracker-miner-f",
+        "tracker-miner-fs", NULL
+    };
+    static const char *const bg_prefixes[] = {
+        "systemd", "dbus", "rsyslog", "snapd", "pulseaudio",
+        "pipewire", "wsl", "cron", NULL
+    };
+    if (matches_exact_list(lower, bg_exact) ||
+        matches_prefix_list(lower, bg_prefixes)) {
         snprintf(category_out, out_len, "background_process");
         return;
     }
@@ -275,12 +327,19 @@ static int read_proc_status(int pid, char *name_out, size_t name_len,
 }
 
 
-/* Read CPU ticks (utime and stime) from /proc/[pid]/stat
- * Format: pid (comm) state ppid ... utime(14) stime(15) ...
+/* Read CPU ticks (utime, stime), thread count, and starttime from /proc/[pid]/stat
+ * Format: pid (comm) state(3) ppid(4) ... utime(14) stime(15) ...
+ *         num_threads(20) itrealvalue(21) starttime(22) ...
  * Because 'comm' can contain spaces and parentheses, we locate the last ')'
  * and parse the fields after it.
  */
-static int read_proc_stat_ticks(int pid, unsigned long *utime_out, unsigned long *stime_out) {
+static int read_proc_stat_fields(int pid,
+                                 unsigned long *utime_out,
+                                 unsigned long *stime_out,
+                                 long *num_threads_out,
+                                 int *threads_avail_out,
+                                 unsigned long long *starttime_out,
+                                 int *starttime_avail_out) {
     char path[MAX_PATH_LEN];
     snprintf(path, sizeof(path), "/proc/%d/stat", pid);
 
@@ -298,22 +357,42 @@ static int read_proc_stat_ticks(int pid, unsigned long *utime_out, unsigned long
     char *closing_paren = strrchr(buffer, ')');
     if (!closing_paren) return -1;
 
-    /* Scan fields starting right after ") " */
+    /* Scan fields starting right after ") " (field 3 through field 22) */
     char state_char;
     int ppid, pgrp, session, tty_nr, tpgid;
     unsigned int flags;
     unsigned long minflt, cminflt, majflt, cmajflt;
     unsigned long utime = 0, stime = 0;
+    long cutime = 0, cstime = 0, priority = 0, nice = 0;
+    long num_threads = 0, itrealvalue = 0;
+    unsigned long long starttime = 0;
 
     int scanned = sscanf(closing_paren + 2,
-                         "%c %d %d %d %d %d %u %lu %lu %lu %lu %lu %lu",
+                         "%c %d %d %d %d %d %u %lu %lu %lu %lu %lu %lu "
+                         "%ld %ld %ld %ld %ld %ld %llu",
                          &state_char, &ppid, &pgrp, &session, &tty_nr, &tpgid,
                          &flags, &minflt, &cminflt, &majflt, &cmajflt,
-                         &utime, &stime);
+                         &utime, &stime,
+                         &cutime, &cstime, &priority, &nice,
+                         &num_threads, &itrealvalue, &starttime);
 
     if (scanned >= 13) {
         *utime_out = utime;
         *stime_out = stime;
+        if (scanned >= 18 && num_threads > 0) {
+            *num_threads_out = num_threads;
+            *threads_avail_out = 1;
+        } else {
+            *num_threads_out = 0;
+            *threads_avail_out = 0;
+        }
+        if (scanned >= 20) {
+            *starttime_out = starttime;
+            *starttime_avail_out = 1;
+        } else {
+            *starttime_out = 0;
+            *starttime_avail_out = 0;
+        }
         return 0;
     }
 
@@ -395,13 +474,17 @@ static int scan_all_processes(ProcessInfo *procs, int max_procs) {
             p->nice_value = 0;
         }
 
-        /* 3. Read CPU ticks for sampling */
-        if (read_proc_stat_ticks(pid, &p->utime, &p->stime) == 0) {
+        /* 3. Read CPU ticks, thread count, and starttime (for PID-reuse guard) */
+        if (read_proc_stat_fields(pid, &p->utime, &p->stime,
+                                  &p->num_threads, &p->threads_available,
+                                  &p->starttime, &p->starttime_available) == 0) {
             p->cpu_available = 1;
         } else {
             p->cpu_available = 0;
             p->utime = 0;
             p->stime = 0;
+            p->threads_available = 0;
+            p->starttime_available = 0;
         }
 
         /* 4. Heuristic classification */
@@ -437,6 +520,11 @@ static void calculate_cpu_usage(ProcessInfo *sample1, int count1,
         for (int j = 0; j < count1; j++) {
             ProcessInfo *p1 = &sample1[j];
             if (p1->pid == p2->pid) {
+                /* Guard against PID reuse between samples via starttime (stat field 22) */
+                if (p1->starttime_available && p2->starttime_available &&
+                    p1->starttime != p2->starttime) {
+                    break;
+                }
                 unsigned long total_ticks1 = p1->utime + p1->stime;
                 unsigned long total_ticks2 = p2->utime + p2->stime;
 
@@ -505,6 +593,16 @@ static int export_json_snapshot(const char *output_path, ProcessInfo *procs, int
         }
 
         fprintf(f, "      \"nice_value\": %d,\n", p->nice_value);
+        if (p->threads_available) {
+            fprintf(f, "      \"num_threads\": %ld,\n", p->num_threads);
+        } else {
+            fprintf(f, "      \"num_threads\": null,\n");
+        }
+        if (p->starttime_available) {
+            fprintf(f, "      \"starttime_ticks\": %llu,\n", p->starttime);
+        } else {
+            fprintf(f, "      \"starttime_ticks\": null,\n");
+        }
         fprintf(f, "      \"workload_category\": \"%s\"\n", p->workload_category);
 
         if (i < count - 1) {
@@ -537,6 +635,7 @@ static void print_usage(const char *prog) {
     printf("  --interval <seconds>  Sampling interval in seconds (default: 1)\n");
     printf("  --oneshot             Take a single two-point sample, write JSON, and exit\n");
     printf("  --iterations <N>      Run exactly N sampling cycles and exit\n");
+    printf("  --classify <name>     Print workload category for a process name and exit\n");
     printf("  --help                Show this help message\n");
 }
 
@@ -557,6 +656,11 @@ int main(int argc, char *argv[]) {
             oneshot = 1;
         } else if (strcmp(argv[i], "--iterations") == 0 && i + 1 < argc) {
             max_iterations = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--classify") == 0 && i + 1 < argc) {
+            char category[32];
+            classify_workload(argv[++i], category, sizeof(category));
+            printf("%s\n", category);
+            return 0;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;

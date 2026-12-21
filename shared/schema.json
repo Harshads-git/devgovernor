@@ -67,6 +67,16 @@
             "minimum": -20,
             "maximum": 19
           },
+          "num_threads": {
+            "type": ["integer", "null"],
+            "minimum": 1,
+            "description": "Thread count from /proc/[pid]/stat field 20"
+          },
+          "starttime_ticks": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "description": "Process start time in clock ticks after boot (/proc/[pid]/stat field 22), used for PID-reuse detection"
+          },
           "workload_category": {
             "type": "string",
             "enum": [
