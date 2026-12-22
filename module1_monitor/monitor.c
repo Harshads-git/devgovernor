@@ -38,19 +38,34 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <signal.h>
+#include <stdint.h>
+#include <limits.h>
 
-#define MAX_PROCESSES 4096
+#define INITIAL_PROC_CAPACITY 256
+#define MAX_PROC_HARD_LIMIT (1 << 20) /* Safety cap against runaway allocation */
 #define MAX_NAME_LEN 256
 #define MAX_PATH_LEN 512
 #define DEFAULT_INTERVAL_SEC 1
 #define DEFAULT_SAMPLE_DELAY_MS 200
 
 /* Global termination flag for graceful shutdown on SIGINT / SIGTERM */
-static volatile int keep_running = 1;
+static volatile sig_atomic_t keep_running = 1;
 
-void handle_signal(int sig) {
+static void handle_signal(int sig) {
     (void)sig;
     keep_running = 0;
+}
+
+static int install_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Do not set SA_RESTART so sleep() exits promptly on signal */
+
+    if (sigaction(SIGINT, &sa, NULL) != 0) return -1;
+    if (sigaction(SIGTERM, &sa, NULL) != 0) return -1;
+    return 0;
 }
 
 /* Data structure representing a single process snapshot */
@@ -72,6 +87,56 @@ typedef struct {
     int cpu_available;        /* 1 if CPU delta was calculated, 0 otherwise */
     char workload_category[32];
 } ProcessInfo;
+
+/* Growable list of ProcessInfo entries (avoids fixed 4096-process truncation) */
+typedef struct {
+    ProcessInfo *items;
+    size_t count;
+    size_t capacity;
+} ProcessList;
+
+static int proc_list_init(ProcessList *list, size_t initial_cap) {
+    list->items = calloc(initial_cap, sizeof(ProcessInfo));
+    if (!list->items) {
+        list->count = 0;
+        list->capacity = 0;
+        return -1;
+    }
+    list->count = 0;
+    list->capacity = initial_cap;
+    return 0;
+}
+
+static void proc_list_free(ProcessList *list) {
+    free(list->items);
+    list->items = NULL;
+    list->count = 0;
+    list->capacity = 0;
+}
+
+static ProcessInfo *proc_list_push_slot(ProcessList *list) {
+    if (list->count >= list->capacity) {
+        if (list->capacity >= MAX_PROC_HARD_LIMIT) {
+            return NULL;
+        }
+        size_t new_cap = list->capacity > 0 ? list->capacity * 2 : INITIAL_PROC_CAPACITY;
+        if (new_cap > MAX_PROC_HARD_LIMIT) {
+            new_cap = MAX_PROC_HARD_LIMIT;
+        }
+        if (new_cap > SIZE_MAX / sizeof(ProcessInfo)) {
+            return NULL;
+        }
+        ProcessInfo *grown = realloc(list->items, new_cap * sizeof(ProcessInfo));
+        if (!grown) {
+            return NULL;
+        }
+        list->items = grown;
+        list->capacity = new_cap;
+    }
+    ProcessInfo *slot = &list->items[list->count];
+    memset(slot, 0, sizeof(ProcessInfo));
+    return slot;
+}
 
 static int matches_exact_list(const char *lower, const char *const *names) {
     for (int i = 0; names[i] != NULL; i++) {
@@ -435,44 +500,61 @@ static void escape_json_string(const char *src, char *dest, size_t dest_len) {
     dest[j] = '\0';
 }
 
-/* Scan all processes currently running in /proc */
-static int scan_all_processes(ProcessInfo *procs, int max_procs) {
+/* Scan all processes currently running in /proc into a dynamic ProcessList */
+static int scan_all_processes(ProcessList *list) {
     DIR *dir = opendir("/proc");
     if (!dir) {
         fprintf(stderr, "Error opening /proc: %s\n", strerror(errno));
         return -1;
     }
 
+    list->count = 0;
     struct dirent *entry;
-    int count = 0;
 
-    while ((entry = readdir(dir)) != NULL && count < max_procs) {
+    while ((entry = readdir(dir)) != NULL) {
         if (!is_pid_dir(entry->d_name)) continue;
 
-        int pid = atoi(entry->d_name);
-        if (pid <= 0) continue;
+        errno = 0;
+        char *endptr = NULL;
+        long pid_long = strtol(entry->d_name, &endptr, 10);
+        if (errno != 0 || endptr == entry->d_name || *endptr != '\0' ||
+            pid_long <= 0 || pid_long > INT_MAX) {
+            continue;
+        }
+        int pid = (int)pid_long;
 
-        ProcessInfo *p = &procs[count];
-        memset(p, 0, sizeof(ProcessInfo));
-        p->pid = pid;
+        char name[MAX_NAME_LEN];
+        char state[16];
+        int ppid = 0;
+        double mem_mb = 0.0;
+        int mem_avail = 0;
 
-        /* 1. Read /proc/[pid]/status */
-        if (read_proc_status(pid, p->name, sizeof(p->name),
-                             p->state, sizeof(p->state),
-                             &p->ppid, &p->memory_mb, &p->memory_available) != 0) {
+        /* 1. Read /proc/[pid]/status before reserving a slot */
+        if (read_proc_status(pid, name, sizeof(name),
+                             state, sizeof(state),
+                             &ppid, &mem_mb, &mem_avail) != 0) {
             /* Process disappeared or inaccessible; safely skip */
             continue;
         }
 
+        ProcessInfo *p = proc_list_push_slot(list);
+        if (!p) {
+            fprintf(stderr, "Warning: process buffer reached limit (%zu entries)\n",
+                    list->capacity);
+            break;
+        }
+
+        p->pid = pid;
+        p->ppid = ppid;
+        snprintf(p->name, sizeof(p->name), "%s", name);
+        snprintf(p->state, sizeof(p->state), "%s", state);
+        p->memory_mb = mem_mb;
+        p->memory_available = mem_avail;
+
         /* 2. Read Nice Value via getpriority() */
         errno = 0;
-        int nice = getpriority(PRIO_PROCESS, pid);
-        if (errno == 0) {
-            p->nice_value = nice;
-        } else {
-            /* Fallback nice value to 0 if getpriority fails due to permission */
-            p->nice_value = 0;
-        }
+        int nice = getpriority(PRIO_PROCESS, (id_t)pid);
+        p->nice_value = (errno == 0) ? nice : 0;
 
         /* 3. Read CPU ticks, thread count, and starttime (for PID-reuse guard) */
         if (read_proc_stat_fields(pid, &p->utime, &p->stime,
@@ -490,62 +572,121 @@ static int scan_all_processes(ProcessInfo *procs, int max_procs) {
         /* 4. Heuristic classification */
         classify_workload(p->name, p->workload_category, sizeof(p->workload_category));
 
-        count++;
+        list->count++;
     }
 
     closedir(dir);
-    return count;
+    return (int)list->count;
 }
 
-/* Calculate CPU utilization across two sampling points
+/* Open-addressing hash map helper for O(1) PID -> ProcessInfo index lookup */
+static inline size_t hash_pid(int pid, size_t mask) {
+    uint32_t x = (uint32_t)pid * 2654435761u;
+    return (size_t)x & mask;
+}
+
+/* Calculate CPU utilization across two sampling points in O(n) average time.
  * Formula:
  *   delta_ticks = (utime2 + stime2) - (utime1 + stime1)
  *   elapsed_seconds = wall-clock time difference
  *   cpu_percent = (delta_ticks / sysconf(_SC_CLK_TCK)) / elapsed_seconds * 100.0
  */
-static void calculate_cpu_usage(ProcessInfo *sample1, int count1,
-                                ProcessInfo *sample2, int count2,
+static void calculate_cpu_usage(const ProcessList *sample1,
+                                ProcessList *sample2,
                                 double elapsed_seconds) {
     long clk_tck = sysconf(_SC_CLK_TCK);
     if (clk_tck <= 0) clk_tck = 100; /* Standard Linux default is 100Hz */
-
     if (elapsed_seconds <= 0.0) elapsed_seconds = 0.001;
 
-    for (int i = 0; i < count2; i++) {
-        ProcessInfo *p2 = &sample2[i];
-        p2->cpu_percent = 0.0;
-        p2->cpu_available = 0;
+    /* Reset CPU availability for all entries in sample2 */
+    for (size_t i = 0; i < sample2->count; i++) {
+        sample2->items[i].cpu_percent = 0.0;
+        sample2->items[i].cpu_available = 0;
+    }
 
-        /* Find matching PID in sample1 */
-        for (int j = 0; j < count1; j++) {
-            ProcessInfo *p1 = &sample1[j];
-            if (p1->pid == p2->pid) {
-                /* Guard against PID reuse between samples via starttime (stat field 22) */
-                if (p1->starttime_available && p2->starttime_available &&
-                    p1->starttime != p2->starttime) {
-                    break;
-                }
-                unsigned long total_ticks1 = p1->utime + p1->stime;
-                unsigned long total_ticks2 = p2->utime + p2->stime;
+    if (sample1->count == 0 || sample2->count == 0) {
+        return;
+    }
 
-                if (total_ticks2 >= total_ticks1) {
-                    unsigned long delta_ticks = total_ticks2 - total_ticks1;
-                    double usage = ((double)delta_ticks / (double)clk_tck) / elapsed_seconds * 100.0;
-                    if (usage < 0.0) usage = 0.0;
-                    p2->cpu_percent = usage;
-                    p2->cpu_available = 1;
-                }
-                break;
+    /* Build power-of-two open-addressing hash table over sample1 (load <= 0.5) */
+    size_t table_cap = 16;
+    while (table_cap < sample1->count * 2) {
+        table_cap <<= 1;
+    }
+    size_t mask = table_cap - 1;
+
+    size_t *slots = malloc(table_cap * sizeof(size_t));
+    if (slots) {
+        for (size_t i = 0; i < table_cap; i++) {
+            slots[i] = SIZE_MAX;
+        }
+        for (size_t i = 0; i < sample1->count; i++) {
+            size_t idx = hash_pid(sample1->items[i].pid, mask);
+            while (slots[idx] != SIZE_MAX) {
+                idx = (idx + 1) & mask;
             }
+            slots[idx] = i;
         }
     }
+
+    for (size_t i = 0; i < sample2->count; i++) {
+        ProcessInfo *p2 = &sample2->items[i];
+        const ProcessInfo *p1 = NULL;
+
+        if (slots) {
+            size_t idx = hash_pid(p2->pid, mask);
+            while (slots[idx] != SIZE_MAX) {
+                const ProcessInfo *cand = &sample1->items[slots[idx]];
+                if (cand->pid == p2->pid) {
+                    p1 = cand;
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        } else {
+            /* Graceful O(n^2) fallback only if hash table allocation failed */
+            for (size_t j = 0; j < sample1->count; j++) {
+                if (sample1->items[j].pid == p2->pid) {
+                    p1 = &sample1->items[j];
+                    break;
+                }
+            }
+        }
+
+        if (!p1) continue;
+
+        /* Guard against PID reuse between samples via starttime (stat field 22) */
+        if (p1->starttime_available && p2->starttime_available &&
+            p1->starttime != p2->starttime) {
+            continue;
+        }
+
+        unsigned long total_ticks1 = p1->utime + p1->stime;
+        unsigned long total_ticks2 = p2->utime + p2->stime;
+        if (total_ticks2 >= total_ticks1) {
+            unsigned long delta_ticks = total_ticks2 - total_ticks1;
+            double usage = ((double)delta_ticks / (double)clk_tck) / elapsed_seconds * 100.0;
+            if (usage < 0.0) usage = 0.0;
+            p2->cpu_percent = usage;
+            p2->cpu_available = 1;
+        }
+    }
+
+    free(slots);
 }
 
-/* Atomically write JSON snapshot conforming to shared/schema.json */
-static int export_json_snapshot(const char *output_path, ProcessInfo *procs, int count,
+/* Durably & atomically write JSON snapshot conforming to shared/schema.json.
+ * Writes to <output_path>.tmp, checks ferror()/fflush()/fsync()/fclose(),
+ * and only then calls POSIX rename(). On any error, removes the .tmp file.
+ */
+static int export_json_snapshot(const char *output_path, const ProcessList *procs,
                                 double sample_interval) {
     char tmp_path[MAX_PATH_LEN + 16];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", output_path);
+    int path_len = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", output_path);
+    if (path_len < 0 || (size_t)path_len >= sizeof(tmp_path)) {
+        fprintf(stderr, "Error: output path too long: %s\n", output_path);
+        return -1;
+    }
 
     FILE *f = fopen(tmp_path, "w");
     if (!f) {
@@ -565,20 +706,22 @@ static int export_json_snapshot(const char *output_path, ProcessInfo *procs, int
     fprintf(f, "  \"schema_version\": 1,\n");
     fprintf(f, "  \"timestamp\": \"%s\",\n", time_str);
     fprintf(f, "  \"sampling_interval_seconds\": %.2f,\n", sample_interval);
-    fprintf(f, "  \"process_count\": %d,\n", count);
+    fprintf(f, "  \"process_count\": %zu,\n", procs->count);
     fprintf(f, "  \"processes\": [\n");
 
     char escaped_name[MAX_NAME_LEN * 2];
+    char escaped_state[32];
 
-    for (int i = 0; i < count; i++) {
-        ProcessInfo *p = &procs[i];
+    for (size_t i = 0; i < procs->count; i++) {
+        const ProcessInfo *p = &procs->items[i];
         escape_json_string(p->name, escaped_name, sizeof(escaped_name));
+        escape_json_string(p->state, escaped_state, sizeof(escaped_state));
 
         fprintf(f, "    {\n");
         fprintf(f, "      \"pid\": %d,\n", p->pid);
         fprintf(f, "      \"ppid\": %d,\n", p->ppid);
         fprintf(f, "      \"name\": \"%s\",\n", escaped_name);
-        fprintf(f, "      \"state\": \"%s\",\n", p->state);
+        fprintf(f, "      \"state\": \"%s\",\n", escaped_state);
 
         if (p->cpu_available) {
             fprintf(f, "      \"cpu_percent\": %.1f,\n", p->cpu_percent);
@@ -605,7 +748,7 @@ static int export_json_snapshot(const char *output_path, ProcessInfo *procs, int
         }
         fprintf(f, "      \"workload_category\": \"%s\"\n", p->workload_category);
 
-        if (i < count - 1) {
+        if (i + 1 < procs->count) {
             fprintf(f, "    },\n");
         } else {
             fprintf(f, "    }\n");
@@ -615,14 +758,53 @@ static int export_json_snapshot(const char *output_path, ProcessInfo *procs, int
     fprintf(f, "  ]\n");
     fprintf(f, "}\n");
 
-    fclose(f);
+    int write_err = ferror(f);
+    if (write_err) {
+        fprintf(stderr, "Error writing snapshot data to %s\n", tmp_path);
+        fclose(f);
+        unlink(tmp_path);
+        return -1;
+    }
+
+    if (fflush(f) != 0) {
+        fprintf(stderr, "Error flushing %s: %s\n", tmp_path, strerror(errno));
+        fclose(f);
+        unlink(tmp_path);
+        return -1;
+    }
+
+    if (fsync(fileno(f)) != 0 && errno != EINVAL && errno != EROFS) {
+        fprintf(stderr, "Error syncing %s to disk: %s\n", tmp_path, strerror(errno));
+        fclose(f);
+        unlink(tmp_path);
+        return -1;
+    }
+
+    if (fclose(f) != 0) {
+        fprintf(stderr, "Error closing %s: %s\n", tmp_path, strerror(errno));
+        unlink(tmp_path);
+        return -1;
+    }
 
     /* Atomic rename to prevent readers from seeing partial writes */
     if (rename(tmp_path, output_path) != 0) {
         fprintf(stderr, "Error renaming %s to %s: %s\n", tmp_path, output_path, strerror(errno));
+        unlink(tmp_path);
         return -1;
     }
 
+    return 0;
+}
+
+static int parse_positive_int(const char *str, int *out) {
+    if (!str || *str == '\0') return -1;
+    errno = 0;
+    char *endptr = NULL;
+    long val = strtol(str, &endptr, 10);
+    if (errno != 0 || endptr == str || *endptr != '\0' || val <= 0 || val > INT_MAX) {
+        return -1;
+    }
+    *out = (int)val;
     return 0;
 }
 
@@ -650,12 +832,17 @@ int main(int argc, char *argv[]) {
         if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
             output_file = argv[++i];
         } else if (strcmp(argv[i], "--interval") == 0 && i + 1 < argc) {
-            interval_sec = atoi(argv[++i]);
-            if (interval_sec <= 0) interval_sec = 1;
+            if (parse_positive_int(argv[++i], &interval_sec) != 0) {
+                fprintf(stderr, "Error: --interval must be a positive integer\n");
+                return 1;
+            }
         } else if (strcmp(argv[i], "--oneshot") == 0) {
             oneshot = 1;
         } else if (strcmp(argv[i], "--iterations") == 0 && i + 1 < argc) {
-            max_iterations = atoi(argv[++i]);
+            if (parse_positive_int(argv[++i], &max_iterations) != 0) {
+                fprintf(stderr, "Error: --iterations must be a positive integer\n");
+                return 1;
+            }
         } else if (strcmp(argv[i], "--classify") == 0 && i + 1 < argc) {
             char category[32];
             classify_workload(argv[++i], category, sizeof(category));
@@ -671,9 +858,11 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    /* Register signal handlers for clean interruption */
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+    /* Register POSIX signal handlers for clean interruption */
+    if (install_signal_handlers() != 0) {
+        fprintf(stderr, "Error registering signal handlers: %s\n", strerror(errno));
+        return 1;
+    }
 
     printf("[DevGovernor Monitor] Starting process monitor...\n");
     printf("  Output target: %s\n", output_file);
@@ -686,13 +875,14 @@ int main(int argc, char *argv[]) {
         printf("  Mode:          Continuous monitoring (Ctrl+C to stop)\n");
     }
 
-    /* Allocate process buffers on heap */
-    ProcessInfo *sample1 = calloc(MAX_PROCESSES, sizeof(ProcessInfo));
-    ProcessInfo *sample2 = calloc(MAX_PROCESSES, sizeof(ProcessInfo));
-    if (!sample1 || !sample2) {
+    /* Initialize growable process buffers on heap */
+    ProcessList sample1 = {0};
+    ProcessList sample2 = {0};
+    if (proc_list_init(&sample1, INITIAL_PROC_CAPACITY) != 0 ||
+        proc_list_init(&sample2, INITIAL_PROC_CAPACITY) != 0) {
         fprintf(stderr, "Error allocating process memory buffers\n");
-        free(sample1);
-        free(sample2);
+        proc_list_free(&sample1);
+        proc_list_free(&sample2);
         return 1;
     }
 
@@ -703,7 +893,7 @@ int main(int argc, char *argv[]) {
         clock_gettime(CLOCK_MONOTONIC, &t_start);
 
         /* First point sample */
-        int count1 = scan_all_processes(sample1, MAX_PROCESSES);
+        int count1 = scan_all_processes(&sample1);
         if (count1 < 0) {
             fprintf(stderr, "Failed to scan /proc\n");
             break;
@@ -713,7 +903,11 @@ int main(int argc, char *argv[]) {
         if (oneshot) {
             usleep(DEFAULT_SAMPLE_DELAY_MS * 1000);
         } else {
-            sleep(interval_sec);
+            sleep((unsigned int)interval_sec);
+        }
+
+        if (!keep_running) {
+            break;
         }
 
         clock_gettime(CLOCK_MONOTONIC, &t_end);
@@ -721,19 +915,19 @@ int main(int argc, char *argv[]) {
                              (t_end.tv_nsec - t_start.tv_nsec) / 1e9;
 
         /* Second point sample */
-        int count2 = scan_all_processes(sample2, MAX_PROCESSES);
+        int count2 = scan_all_processes(&sample2);
         if (count2 < 0) {
             fprintf(stderr, "Failed to scan /proc second time\n");
             break;
         }
 
-        /* Compute CPU utilization across the two samples */
-        calculate_cpu_usage(sample1, count1, sample2, count2, elapsed_sec);
+        /* Compute CPU utilization across the two samples (O(n) hash lookup) */
+        calculate_cpu_usage(&sample1, &sample2, elapsed_sec);
 
-        /* Export JSON */
-        if (export_json_snapshot(output_file, sample2, count2, elapsed_sec) == 0) {
-            printf("[DevGovernor Monitor] Snapshot written (%d processes, %.2fs elapsed)\n",
-                   count2, elapsed_sec);
+        /* Export JSON durably & atomically */
+        if (export_json_snapshot(output_file, &sample2, elapsed_sec) == 0) {
+            printf("[DevGovernor Monitor] Snapshot written (%zu processes, %.2fs elapsed)\n",
+                   sample2.count, elapsed_sec);
         } else {
             fprintf(stderr, "[DevGovernor Monitor] Failed to write snapshot\n");
         }
@@ -745,7 +939,7 @@ int main(int argc, char *argv[]) {
     }
 
     printf("[DevGovernor Monitor] Stopped cleanly.\n");
-    free(sample1);
-    free(sample2);
+    proc_list_free(&sample1);
+    proc_list_free(&sample2);
     return 0;
 }

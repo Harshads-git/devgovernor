@@ -18,8 +18,10 @@ Validates:
 
 import json
 import os
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 DEVGOV_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -161,6 +163,88 @@ class TestMonitorStatFields(unittest.TestCase):
             proc.wait()
             if os.path.exists(tmp_out):
                 os.remove(tmp_out)
+
+
+class TestMonitorReliability(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.isfile(MONITOR_BIN):
+            raise unittest.SkipTest("Monitor binary not found. Run 'make' first.")
+
+    def test_atomic_write_leaves_no_tmp_file(self):
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+            tmp_out = tf.name
+        try:
+            res = subprocess.run(
+                [MONITOR_BIN, "--output", tmp_out, "--oneshot"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(os.path.exists(tmp_out))
+            self.assertFalse(os.path.exists(tmp_out + ".tmp"))
+        finally:
+            for path in (tmp_out, tmp_out + ".tmp"):
+                if os.path.exists(path):
+                    os.remove(path)
+
+    def test_invalid_interval_and_iterations_rejected(self):
+        for flag in ("--interval", "--iterations"):
+            for bad in ("0", "-3", "abc", "12xyz"):
+                with self.subTest(flag=flag, bad=bad):
+                    res = subprocess.run(
+                        [MONITOR_BIN, flag, bad, "--oneshot"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=5,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+
+    def test_sigterm_exits_cleanly_without_tmp(self):
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+            tmp_out = tf.name
+        try:
+            proc = subprocess.Popen(
+                [MONITOR_BIN, "--output", tmp_out, "--interval", "30"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(0.3)
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, f"stderr: {stderr}")
+            self.assertIn("Stopped cleanly", stdout)
+            self.assertFalse(os.path.exists(tmp_out + ".tmp"))
+        finally:
+            for path in (tmp_out, tmp_out + ".tmp"):
+                if os.path.exists(path):
+                    os.remove(path)
+
+    def test_two_iterations_valid_json(self):
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+            tmp_out = tf.name
+        try:
+            res = subprocess.run(
+                [MONITOR_BIN, "--output", tmp_out, "--interval", "1", "--iterations", "2"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            with open(tmp_out, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data["process_count"], len(data["processes"]))
+            self.assertGreater(len(data["processes"]), 0)
+            self.assertFalse(os.path.exists(tmp_out + ".tmp"))
+        finally:
+            for path in (tmp_out, tmp_out + ".tmp"):
+                if os.path.exists(path):
+                    os.remove(path)
 
 
 if __name__ == "__main__":
