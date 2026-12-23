@@ -58,153 +58,43 @@
 #include <sys/stat.h>
 #include <signal.h>
 
+#include "proc_util.h"
+#include "cfs_weights.h"
+#include "json_util.h"
+
 /* ============================================================
  * Constants
  * ============================================================ */
 #define DEFAULT_AUDIT_FILE   "data/actions.jsonl"
-#define MAX_NAME_LEN         256
-#define MAX_PATH_LEN         512
+#define MAX_NAME_LEN         DEVGOV_MAX_NAME_LEN
+#define MAX_PATH_LEN         DEVGOV_MAX_PATH_LEN
 #define MAX_MSG_LEN          512
 #define MAX_LINE_LEN         4096  /* For JSON line parsing */
 
 /* Sentinel: a requested_nice value that signals "no request" (inspect-only) */
 #define NO_REQUESTED_NICE    -999
 
-/* ============================================================
- * CFS Nice-to-Weight Table
- * [VIVA] The Linux CFS scheduler converts nice values into integer weights
- * using a fixed table (sched_prio_to_weight[] in kernel/sched/core.c).
- * The ratio between adjacent entries is approximately 1.25, so each nice
- * step changes CPU share by ~25%.  A task with weight W_i and total runqueue
- * weight W_total receives:
- *   CPU share ~ W_i / W_total
- * Virtual runtime (vruntime) is incremented proportionally to 1/weight, so
- * higher-weight tasks accumulate vruntime more slowly and are picked more often.
- * ============================================================ */
-static const unsigned int cfs_nice_to_weight[40] = {
- /* nice -20 */ 88761,
- /* nice -19 */ 71755,
- /* nice -18 */ 56483,
- /* nice -17 */ 46273,
- /* nice -16 */ 36291,
- /* nice -15 */ 29154,
- /* nice -14 */ 23254,
- /* nice -13 */ 18705,
- /* nice -12 */ 14949,
- /* nice -11 */ 11916,
- /* nice -10 */  9548,
- /* nice  -9 */  7620,
- /* nice  -8 */  6100,
- /* nice  -7 */  4904,
- /* nice  -6 */  3906,
- /* nice  -5 */  3121,
- /* nice  -4 */  2501,
- /* nice  -3 */  1991,
- /* nice  -2 */  1586,
- /* nice  -1 */  1277,
- /* nice   0 */  1024,  /* default weight -- baseline */
- /* nice  +1 */   820,
- /* nice  +2 */   655,
- /* nice  +3 */   526,
- /* nice  +4 */   423,
- /* nice  +5 */   335,
- /* nice  +6 */   272,
- /* nice  +7 */   215,
- /* nice  +8 */   172,
- /* nice  +9 */   137,
- /* nice +10 */   110,
- /* nice +11 */    87,
- /* nice +12 */    70,
- /* nice +13 */    56,
- /* nice +14 */    45,
- /* nice +15 */    36,
- /* nice +16 */    29,
- /* nice +17 */    23,
- /* nice +18 */    18,
- /* nice +19 */    15,
-};
-
-/* Helper: return CFS weight for a nice value in [-20, 19] */
+/* Thin wrappers over shared common/ helpers */
 static unsigned int nice_to_cfs_weight(int nice) {
-    if (nice < -20) nice = -20;
-    if (nice >  19) nice =  19;
-    return cfs_nice_to_weight[nice + 20];
+    return devgov_nice_to_cfs_weight(nice);
 }
 
-/* ============================================================
- * /proc Parsing Helpers
- * ============================================================ */
-
-/*
- * get_process_info -- Read process metadata from /proc/<pid>/status
- *
- * Populates: name_out, state_out, ppid_out, mem_mb_out.
- * Returns 0 on success, -1 if the process doesn't exist or /proc is
- * inaccessible.
- *
- * [VIVA] /proc is a virtual pseudo-filesystem maintained entirely in kernel
- * memory; no disk I/O occurs when reading these files.  Each numeric
- * subdirectory corresponds to a live process identified by its PID.
- */
 static int get_process_info(int pid, char *name_out, size_t name_len,
                             char *state_out, size_t state_len,
                             int *ppid_out, double *mem_mb_out) {
-    (void)state_len;  /* suppress unused-parameter warning */
-
-    char path[MAX_PATH_LEN];
-    snprintf(path, sizeof(path), "/proc/%d/status", pid);
-
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-
-    char line[256];
-    name_out[0]  = '\0';
-    state_out[0] = '\0';
-    *ppid_out    = 0;
-    *mem_mb_out  = 0.0;
-
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "Name:", 5) == 0) {
-            char *p = line + 5;
-            while (*p == ' ' || *p == '\t') p++;
-            char *end = p + strlen(p) - 1;
-            while (end > p && (*end == '\n' || *end == '\r' || *end == ' '))
-                *end-- = '\0';
-            snprintf(name_out, name_len, "%s", p);
-
-        } else if (strncmp(line, "State:", 6) == 0) {
-            char *p = line + 6;
-            while (*p == ' ' || *p == '\t') p++;
-            if (*p) { state_out[0] = *p; state_out[1] = '\0'; }
-
-        } else if (strncmp(line, "PPid:", 5) == 0) {
-            *ppid_out = atoi(line + 5);
-
-        } else if (strncmp(line, "VmRSS:", 6) == 0) {
-            long kb = 0;
-            if (sscanf(line + 6, "%ld", &kb) == 1)
-                *mem_mb_out = (double)kb / 1024.0;
-        }
+    DevGovProcStatus status;
+    if (devgov_read_proc_status(pid, &status) != 0) {
+        return -1;
     }
-
-    fclose(f);
+    devgov_copy_str(name_out, name_len, status.name);
+    devgov_copy_str(state_out, state_len, status.state);
+    *ppid_out = status.ppid;
+    *mem_mb_out = status.memory_mb;
     return 0;
 }
 
-/*
- * get_process_nice -- Read current nice value via getpriority()
- *
- * [VIVA] getpriority(PRIO_PROCESS, pid) returns the nice value on success.
- * CRITICALLY: -1 is BOTH a valid nice value AND the error return.  To
- * distinguish between them, errno must be cleared to 0 before the call;
- * if errno is non-zero after the call returns -1, an error occurred.
- */
 static int get_process_nice(int pid, int *nice_out) {
-    errno = 0;                              /* [VIVA] Must clear errno first */
-    int val = getpriority(PRIO_PROCESS, (id_t)pid);
-    if (errno != 0) return -1;             /* real error (ESRCH, EPERM, ...) */
-    *nice_out = val;
-    return 0;
+    return devgov_read_proc_nice(pid, nice_out);
 }
 
 /* ============================================================
@@ -232,26 +122,14 @@ static void log_action(const char *audit_path, int pid, const char *process_name
         return;
     }
 
-    time_t now = time(NULL);
-    struct tm tm_utc;
-    gmtime_r(&now, &tm_utc);
     char ts[64];
-    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
-
-    /* Sanitise message (replace " with ') for valid JSON */
-    char safe_msg[MAX_MSG_LEN];
-    {
-        size_t i = 0, j = 0;
-        const char *m = message ? message : "";
-        while (m[i] && j < sizeof(safe_msg) - 1) {
-            safe_msg[j++] = (m[i] == '"') ? '\'' : m[i];
-            i++;
-        }
-        safe_msg[j] = '\0';
+    if (devgov_format_utc_iso8601(ts, sizeof(ts)) != 0) {
+        devgov_copy_str(ts, sizeof(ts), "1970-01-01T00:00:00Z");
     }
 
-    fprintf(f, "{\"timestamp\": \"%s\", \"pid\": %d, \"process_name\": \"%s\", ",
-            ts, pid, process_name ? process_name : "unknown");
+    fprintf(f, "{\"timestamp\": \"%s\", \"pid\": %d, \"process_name\": ", ts, pid);
+    devgov_json_write_string(f, process_name ? process_name : "unknown");
+    fprintf(f, ", ");
 
     if (prev_nice >= -20 && prev_nice <= 19)
         fprintf(f, "\"previous_nice\": %d, ", prev_nice);
@@ -268,9 +146,17 @@ static void log_action(const char *audit_path, int pid, const char *process_name
     else
         fprintf(f, "\"resulting_nice\": null, ");
 
-    fprintf(f, "\"action_type\": \"%s\", \"status\": \"%s\", \"message\": \"%s\"}\n",
-            action_type, status, safe_msg);
+    fprintf(f, "\"action_type\": ");
+    devgov_json_write_string(f, action_type ? action_type : "unknown");
+    fprintf(f, ", \"status\": ");
+    devgov_json_write_string(f, status ? status : "unknown");
+    fprintf(f, ", \"message\": ");
+    devgov_json_write_string(f, message ? message : "");
+    fprintf(f, "}\n");
 
+    if (fflush(f) != 0 || ferror(f)) {
+        fprintf(stderr, "[Governor Warning] Failed writing audit record to '%s'\n", audit_path);
+    }
     fclose(f);
 }
 
@@ -278,11 +164,7 @@ static void log_action(const char *audit_path, int pid, const char *process_name
  * Priority Class Helper
  * ============================================================ */
 static const char *priority_class_label(int nice) {
-    if (nice < -10) return "REALTIME-ADJACENT (very high weight, nice < -10)";
-    if (nice <   0) return "HIGH PRIORITY (nice < 0, boosted CPU share)";
-    if (nice ==  0) return "STANDARD PRIORITY (nice 0, default Linux baseline)";
-    if (nice <= 10) return "LOW / BACKGROUND (nice 1-10, reduced CPU share)";
-    return "BATCH / IDLE (nice 11-19, minimal CPU share)";
+    return devgov_priority_class_label(nice);
 }
 
 /* ============================================================

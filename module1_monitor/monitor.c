@@ -41,10 +41,13 @@
 #include <stdint.h>
 #include <limits.h>
 
+#include "proc_util.h"
+#include "json_util.h"
+
 #define INITIAL_PROC_CAPACITY 256
 #define MAX_PROC_HARD_LIMIT (1 << 20) /* Safety cap against runaway allocation */
-#define MAX_NAME_LEN 256
-#define MAX_PATH_LEN 512
+#define MAX_NAME_LEN DEVGOV_MAX_NAME_LEN
+#define MAX_PATH_LEN DEVGOV_MAX_PATH_LEN
 #define DEFAULT_INTERVAL_SEC 1
 #define DEFAULT_SAMPLE_DELAY_MS 200
 
@@ -314,78 +317,18 @@ static void refine_process_name(int pid, char *name_out, size_t name_len) {
     }
 }
 
-/* Read process status from /proc/[pid]/status
- * Extracts: Name, State, PPid, and VmRSS (Resident Set Size).
+/* Read process status via shared common/proc_util and apply monitor-specific
+ * runtime disambiguation (e.g. Node.js MainThread for VS Code in WSL).
  */
-static int read_proc_status(int pid, char *name_out, size_t name_len,
-                            char *state_out, size_t state_len,
-                            int *ppid_out, double *mem_mb_out, int *mem_avail_out) {
-    char path[MAX_PATH_LEN];
-    snprintf(path, sizeof(path), "/proc/%d/status", pid);
-
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        /* Process may have exited between readdir and fopen (ENOENT/ESRCH) */
+static int read_proc_status(int pid, DevGovProcStatus *status_out) {
+    if (devgov_read_proc_status(pid, status_out) != 0) {
         return -1;
     }
 
-    char line[512];
-    *ppid_out = 0;
-    *mem_avail_out = 0;
-    *mem_mb_out = 0.0;
-    name_out[0] = '\0';
-    state_out[0] = '\0';
-
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "Name:", 5) == 0) {
-            char *p = line + 5;
-            while (*p == ' ' || *p == '\t') p++;
-            char *end = p + strlen(p) - 1;
-            while (end > p && (*end == '\n' || *end == '\r' || *end == ' ')) *end-- = '\0';
-            snprintf(name_out, name_len, "%s", p);
-        } else if (strncmp(line, "State:", 6) == 0) {
-            char *p = line + 6;
-            while (*p == ' ' || *p == '\t') p++;
-            /* Take the single state letter, e.g., 'S', 'R', 'Z' */
-            if (*p) {
-                state_out[0] = *p;
-                state_out[1] = '\0';
-            }
-        } else if (strncmp(line, "PPid:", 5) == 0) {
-            *ppid_out = atoi(line + 5);
-        } else if (strncmp(line, "VmRSS:", 6) == 0) {
-            long rss_kb = 0;
-            if (sscanf(line + 6, "%ld", &rss_kb) == 1) {
-                *mem_mb_out = (double)rss_kb / 1024.0;
-                *mem_avail_out = 1;
-            }
-        }
-    }
-
-    fclose(f);
-
-    /* If process name is still empty, fallback to reading /proc/[pid]/comm */
-    if (name_out[0] == '\0') {
-        snprintf(path, sizeof(path), "/proc/%d/comm", pid);
-        FILE *fc = fopen(path, "r");
-        if (fc) {
-            if (fgets(name_out, (int)name_len, fc)) {
-                char *end = name_out + strlen(name_out) - 1;
-                while (end >= name_out && (*end == '\n' || *end == '\r')) *end-- = '\0';
-            }
-            fclose(fc);
-        }
-    }
-
-    /* Disambiguate generic runtime/thread names (like Node.js MainThread for VS Code) */
-    if (strcmp(name_out, "MainThread") == 0 ||
-        strcmp(name_out, "node") == 0 ||
-        strcmp(name_out, "sh") == 0) {
-        refine_process_name(pid, name_out, name_len);
-    }
-
-    if (state_out[0] == '\0') {
-        snprintf(state_out, state_len, "?");
+    if (strcmp(status_out->name, "MainThread") == 0 ||
+        strcmp(status_out->name, "node") == 0 ||
+        strcmp(status_out->name, "sh") == 0) {
+        refine_process_name(pid, status_out->name, sizeof(status_out->name));
     }
 
     return 0;
@@ -464,42 +407,6 @@ static int read_proc_stat_fields(int pid,
     return -1;
 }
 
-/* Escape string for safe JSON serialization */
-static void escape_json_string(const char *src, char *dest, size_t dest_len) {
-    size_t j = 0;
-    for (size_t i = 0; src[i] && j + 2 < dest_len; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if (c == '"') {
-            dest[j++] = '\\';
-            dest[j++] = '"';
-        } else if (c == '\\') {
-            dest[j++] = '\\';
-            dest[j++] = '\\';
-        } else if (c == '\b') {
-            dest[j++] = '\\';
-            dest[j++] = 'b';
-        } else if (c == '\f') {
-            dest[j++] = '\\';
-            dest[j++] = 'f';
-        } else if (c == '\n') {
-            dest[j++] = '\\';
-            dest[j++] = 'n';
-        } else if (c == '\r') {
-            dest[j++] = '\\';
-            dest[j++] = 'r';
-        } else if (c == '\t') {
-            dest[j++] = '\\';
-            dest[j++] = 't';
-        } else if (c < 32) {
-            /* Skip unprintable control characters */
-            continue;
-        } else {
-            dest[j++] = (char)c;
-        }
-    }
-    dest[j] = '\0';
-}
-
 /* Scan all processes currently running in /proc into a dynamic ProcessList */
 static int scan_all_processes(ProcessList *list) {
     DIR *dir = opendir("/proc");
@@ -523,16 +430,10 @@ static int scan_all_processes(ProcessList *list) {
         }
         int pid = (int)pid_long;
 
-        char name[MAX_NAME_LEN];
-        char state[16];
-        int ppid = 0;
-        double mem_mb = 0.0;
-        int mem_avail = 0;
+        DevGovProcStatus status;
 
         /* 1. Read /proc/[pid]/status before reserving a slot */
-        if (read_proc_status(pid, name, sizeof(name),
-                             state, sizeof(state),
-                             &ppid, &mem_mb, &mem_avail) != 0) {
+        if (read_proc_status(pid, &status) != 0) {
             /* Process disappeared or inaccessible; safely skip */
             continue;
         }
@@ -545,16 +446,15 @@ static int scan_all_processes(ProcessList *list) {
         }
 
         p->pid = pid;
-        p->ppid = ppid;
-        snprintf(p->name, sizeof(p->name), "%s", name);
-        snprintf(p->state, sizeof(p->state), "%s", state);
-        p->memory_mb = mem_mb;
-        p->memory_available = mem_avail;
+        p->ppid = status.ppid;
+        devgov_copy_str(p->name, sizeof(p->name), status.name);
+        devgov_copy_str(p->state, sizeof(p->state), status.state);
+        p->memory_mb = status.memory_mb;
+        p->memory_available = status.memory_available;
 
-        /* 2. Read Nice Value via getpriority() */
-        errno = 0;
-        int nice = getpriority(PRIO_PROCESS, (id_t)pid);
-        p->nice_value = (errno == 0) ? nice : 0;
+        /* 2. Read Nice Value via shared helper (clears errno before getpriority) */
+        int nice = 0;
+        p->nice_value = (devgov_read_proc_nice(pid, &nice) == 0) ? nice : 0;
 
         /* 3. Read CPU ticks, thread count, and starttime (for PID-reuse guard) */
         if (read_proc_stat_fields(pid, &p->utime, &p->stime,
@@ -695,11 +595,10 @@ static int export_json_snapshot(const char *output_path, const ProcessList *proc
     }
 
     /* Generate ISO-8601 UTC timestamp */
-    time_t now = time(NULL);
-    struct tm tm_utc;
-    gmtime_r(&now, &tm_utc);
     char time_str[64];
-    strftime(time_str, sizeof(time_str), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    if (devgov_format_utc_iso8601(time_str, sizeof(time_str)) != 0) {
+        devgov_copy_str(time_str, sizeof(time_str), "1970-01-01T00:00:00Z");
+    }
 
     /* Write JSON header */
     fprintf(f, "{\n");
@@ -709,19 +608,18 @@ static int export_json_snapshot(const char *output_path, const ProcessList *proc
     fprintf(f, "  \"process_count\": %zu,\n", procs->count);
     fprintf(f, "  \"processes\": [\n");
 
-    char escaped_name[MAX_NAME_LEN * 2];
-    char escaped_state[32];
-
     for (size_t i = 0; i < procs->count; i++) {
         const ProcessInfo *p = &procs->items[i];
-        escape_json_string(p->name, escaped_name, sizeof(escaped_name));
-        escape_json_string(p->state, escaped_state, sizeof(escaped_state));
 
         fprintf(f, "    {\n");
         fprintf(f, "      \"pid\": %d,\n", p->pid);
         fprintf(f, "      \"ppid\": %d,\n", p->ppid);
-        fprintf(f, "      \"name\": \"%s\",\n", escaped_name);
-        fprintf(f, "      \"state\": \"%s\",\n", escaped_state);
+        fprintf(f, "      \"name\": ");
+        devgov_json_write_string(f, p->name);
+        fprintf(f, ",\n");
+        fprintf(f, "      \"state\": ");
+        devgov_json_write_string(f, p->state);
+        fprintf(f, ",\n");
 
         if (p->cpu_available) {
             fprintf(f, "      \"cpu_percent\": %.1f,\n", p->cpu_percent);

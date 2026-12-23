@@ -9,9 +9,13 @@ build:
 clean:
 	$(MAKE) -C module1_monitor clean
 	$(MAKE) -C module2_governor clean
-	rm -f data/processes.json data/processes.json.tmp data/actions.jsonl
+	rm -f tests/test_common data/processes.json data/processes.json.tmp data/actions.jsonl
 
 test: build
+	gcc -Wall -Wextra -Werror -O2 -std=c99 -D_POSIX_C_SOURCE=200809L -Icommon \
+		-o tests/test_common tests/test_common.c \
+		common/proc_util.c common/cfs_weights.c common/json_util.c
+	./tests/test_common
 	python3 tests/test_all.py
 	python3 tests/test_monitor.py
 	python3 tests/test_governor.py

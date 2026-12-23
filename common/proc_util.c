@@ -1,0 +1,124 @@
+/**
+ * DevGovernor — Shared /proc & Time Utilities (common/proc_util.c)
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include "proc_util.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <time.h>
+
+void devgov_copy_str(char *dest, size_t dest_len, const char *src) {
+    if (!dest || dest_len == 0) return;
+    if (!src) {
+        dest[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= dest_len) {
+        n = dest_len - 1;
+    }
+    memcpy(dest, src, n);
+    dest[n] = '\0';
+}
+
+int devgov_read_proc_status(int pid, DevGovProcStatus *out) {
+    if (pid <= 0 || !out) return -1;
+
+    char path[DEVGOV_MAX_PATH_LEN];
+    int path_len = snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
+        return -1;
+    }
+
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+
+    memset(out, 0, sizeof(*out));
+    char line[512];
+
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "Name:", 5) == 0) {
+            char *p = line + 5;
+            while (*p == ' ' || *p == '\t') p++;
+            size_t len = strlen(p);
+            while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r' || p[len - 1] == ' ')) {
+                p[--len] = '\0';
+            }
+            devgov_copy_str(out->name, sizeof(out->name), p);
+        } else if (strncmp(line, "State:", 6) == 0) {
+            char *p = line + 6;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p != '\0') {
+                out->state[0] = *p;
+                out->state[1] = '\0';
+            }
+        } else if (strncmp(line, "PPid:", 5) == 0) {
+            char *endptr = NULL;
+            long ppid = strtol(line + 5, &endptr, 10);
+            if (endptr != line + 5 && ppid >= 0) {
+                out->ppid = (int)ppid;
+            }
+        } else if (strncmp(line, "VmRSS:", 6) == 0) {
+            long rss_kb = 0;
+            if (sscanf(line + 6, "%ld", &rss_kb) == 1 && rss_kb >= 0) {
+                out->memory_mb = (double)rss_kb / 1024.0;
+                out->memory_available = 1;
+            }
+        }
+    }
+
+    fclose(f);
+
+    /* Fallback to /proc/<pid>/comm if Name was empty */
+    if (out->name[0] == '\0') {
+        path_len = snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+        if (path_len > 0 && (size_t)path_len < sizeof(path)) {
+            FILE *fc = fopen(path, "r");
+            if (fc) {
+                if (fgets(out->name, (int)sizeof(out->name), fc)) {
+                    size_t len = strlen(out->name);
+                    while (len > 0 &&
+                           (out->name[len - 1] == '\n' || out->name[len - 1] == '\r')) {
+                        out->name[--len] = '\0';
+                    }
+                }
+                fclose(fc);
+            }
+        }
+    }
+
+    if (out->state[0] == '\0') {
+        devgov_copy_str(out->state, sizeof(out->state), "?");
+    }
+
+    return 0;
+}
+
+int devgov_read_proc_nice(int pid, int *nice_out) {
+    if (pid <= 0 || !nice_out) {
+        errno = EINVAL;
+        return -1;
+    }
+    errno = 0;
+    int val = getpriority(PRIO_PROCESS, (id_t)pid);
+    if (errno != 0) {
+        return -1;
+    }
+    *nice_out = val;
+    return 0;
+}
+
+int devgov_format_utc_iso8601(char *buf, size_t buf_len) {
+    if (!buf || buf_len < 21) return -1;
+    time_t now = time(NULL);
+    struct tm tm_utc;
+    if (!gmtime_r(&now, &tm_utc)) return -1;
+    return strftime(buf, buf_len, "%Y-%m-%dT%H:%M:%SZ", &tm_utc) > 0 ? 0 : -1;
+}

@@ -2,6 +2,7 @@
 *.o
 module1_monitor/monitor
 module2_governor/governor
+tests/test_common
 
 # Runtime generated data
 data/processes.json

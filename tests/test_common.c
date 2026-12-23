@@ -1,0 +1,119 @@
+/**
+ * DevGovernor — Unit Tests for Shared common/ C Library
+ *
+ * Compiled and executed by `make test` to verify:
+ *   1. cfs_weights: exact Linux kernel weights and clamping [-20, 19]
+ *   2. json_util: RFC 8259 escaping (quotes, backslashes, control chars,
+ *      buffer truncation safety without partial escapes, stream writer)
+ *   3. proc_util: safe string copy, /proc/self/status read, nonexistent PID,
+ *      getpriority() wrapper, UTC ISO-8601 timestamp format
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "cfs_weights.h"
+#include "json_util.h"
+#include "proc_util.h"
+
+static void test_cfs_weights(void) {
+    assert(devgov_nice_to_cfs_weight(-20) == 88761u);
+    assert(devgov_nice_to_cfs_weight(-5)  == 3121u);
+    assert(devgov_nice_to_cfs_weight(-2)  == 1586u);
+    assert(devgov_nice_to_cfs_weight(0)   == 1024u);
+    assert(devgov_nice_to_cfs_weight(10)  == 110u);
+    assert(devgov_nice_to_cfs_weight(19)  == 15u);
+
+    /* Out-of-range clamping */
+    assert(devgov_nice_to_cfs_weight(-99) == 88761u);
+    assert(devgov_nice_to_cfs_weight(99)  == 15u);
+
+    /* Monotonic decrease as nice increases */
+    for (int n = -20; n < 19; n++) {
+        assert(devgov_nice_to_cfs_weight(n) > devgov_nice_to_cfs_weight(n + 1));
+    }
+
+    assert(strstr(devgov_priority_class_label(-15), "REALTIME-ADJACENT") != NULL);
+    assert(strstr(devgov_priority_class_label(-2),  "HIGH") != NULL);
+    assert(strstr(devgov_priority_class_label(0),   "STANDARD") != NULL);
+    assert(strstr(devgov_priority_class_label(5),   "LOW") != NULL);
+    assert(strstr(devgov_priority_class_label(15),  "BATCH") != NULL);
+}
+
+static void test_json_escape(void) {
+    char out[128];
+
+    size_t n = devgov_json_escape("a\"b\\c\nd\re\tf\bg\fh\x01\x1f", out, sizeof(out));
+    assert(strcmp(out, "a\\\"b\\\\c\\nd\\re\\tf\\bg\\fh\\u0001\\u001f") == 0);
+    assert(n == strlen(out));
+
+    /* NULL input produces empty string */
+    assert(devgov_json_escape(NULL, out, sizeof(out)) == 0);
+    assert(out[0] == '\0');
+
+    /* Truncation must never split an escape sequence */
+    char tiny[5];
+    n = devgov_json_escape("a\x01z", tiny, sizeof(tiny));
+    assert(strcmp(tiny, "a") == 0); /* \u0001 needs 6 bytes, doesn't fit */
+    assert(n == 1);
+
+    char small[4];
+    n = devgov_json_escape("a\"b", small, sizeof(small));
+    assert(strcmp(small, "a\\\"") == 0); /* 3 bytes + NUL fits exactly */
+    assert(n == 3);
+
+    /* Stream writer test via tmpfile() */
+    FILE *tmp = tmpfile();
+    assert(tmp != NULL);
+    assert(devgov_json_write_string(tmp, "proc\"\\name\n\x07") == 0);
+    rewind(tmp);
+    char stream_buf[64] = {0};
+    assert(fgets(stream_buf, sizeof(stream_buf), tmp) != NULL);
+    fclose(tmp);
+    assert(strcmp(stream_buf, "\"proc\\\"\\\\name\\n\\u0007\"") == 0);
+}
+
+static void test_proc_util(void) {
+    char copy[5];
+    devgov_copy_str(copy, sizeof(copy), "abcdefgh");
+    assert(strcmp(copy, "abcd") == 0);
+
+    devgov_copy_str(copy, sizeof(copy), NULL);
+    assert(copy[0] == '\0');
+
+    /* Self PID status must succeed */
+    DevGovProcStatus st;
+    int self_pid = (int)getpid();
+    assert(devgov_read_proc_status(self_pid, &st) == 0);
+    assert(st.name[0] != '\0');
+    assert(st.state[0] != '\0');
+    assert(st.ppid >= 0);
+
+    /* Non-existent PID must fail cleanly */
+    assert(devgov_read_proc_status(999999, &st) == -1);
+    assert(devgov_read_proc_status(-1, &st) == -1);
+
+    /* Self nice query must succeed and be in valid POSIX range */
+    int nice = 0;
+    assert(devgov_read_proc_nice(self_pid, &nice) == 0);
+    assert(nice >= -20 && nice <= 19);
+
+    /* Timestamp format: YYYY-MM-DDTHH:MM:SSZ (20 chars) */
+    char ts[32];
+    assert(devgov_format_utc_iso8601(ts, sizeof(ts)) == 0);
+    assert(strlen(ts) == 20);
+    assert(ts[4] == '-' && ts[7] == '-' && ts[10] == 'T' && ts[19] == 'Z');
+    assert(devgov_format_utc_iso8601(ts, 10) == -1);
+}
+
+int main(void) {
+    test_cfs_weights();
+    test_json_escape();
+    test_proc_util();
+    printf("[test_common] All common/ C unit tests passed.\n");
+    return 0;
+}
