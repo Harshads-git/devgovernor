@@ -464,6 +464,91 @@ class TestGovernorBinary(unittest.TestCase):
         finally:
             os.unlink(audit)
 
+    # ------------------------------------------------------------------
+    # 16: strict numeric CLI validation (reject atoi garbage/overflow)
+    # ------------------------------------------------------------------
+    def test_16_strict_cli_int_validation(self):
+        audit = make_tmp_audit()
+        try:
+            for bad_pid in ["abc", "12abc", "999999999999"]:
+                res = run_gov("inspect", bad_pid, "--history", audit)
+                self.assertNotEqual(res.returncode, 0, f"Should reject PID {bad_pid}")
+            for bad_nice in ["abc", "5.5", "10x", "999999999999"]:
+                res = run_gov("evaluate", "2", bad_nice, "--history", audit)
+                self.assertNotEqual(res.returncode, 0, f"Should reject nice {bad_nice}")
+                res = run_gov("set-nice", "2", bad_nice, "--yes", "--history", audit)
+                self.assertNotEqual(res.returncode, 0, f"Should reject nice {bad_nice}")
+        finally:
+            os.unlink(audit)
+
+    # ------------------------------------------------------------------
+    # 17: unknown flags, missing values, and flags before positionals
+    # ------------------------------------------------------------------
+    def test_17_cli_flag_hardening(self):
+        audit = make_tmp_audit()
+        try:
+            self.assertNotEqual(run_gov("evaluate", "2", "5", "--bogus").returncode, 0)
+            self.assertNotEqual(run_gov("inspect", "2", "--history").returncode, 0)
+            self.assertNotEqual(run_gov("recommend-all", "--input").returncode, 0)
+            self.assertNotEqual(run_gov("inspect", "2", "extra").returncode, 0)
+
+            proc = subprocess.Popen(["sleep", "60"])
+            time.sleep(0.1)
+            try:
+                # Flags BEFORE positional arguments must work
+                res = run_gov("evaluate", "--history", audit, str(proc.pid), "5")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                res = run_gov("set-nice", "--yes", "--history", audit, str(proc.pid), "5", timeout=5)
+                self.assertIn(res.returncode, [0, 1])
+            finally:
+                proc.terminate()
+                proc.wait()
+        finally:
+            os.unlink(audit)
+
+    # ------------------------------------------------------------------
+    # 18: hardened JSON parser (whitespace, escaped quotes, decoy keys, braces)
+    #     + consistent recommend-all audit schema
+    # ------------------------------------------------------------------
+    def test_18_hardened_json_and_audit_consistency(self):
+        audit = make_tmp_audit()
+        fd, snap_path = tempfile.mkstemp(suffix=".json", prefix="gov_snap_")
+        os.close(fd)
+        try:
+            tricky_json = """{
+  "schema_version" : 1,
+  "processes" : [
+    {
+      "name" : "decoy \\"pid\\": 999 {inner} \\\\ \\t",
+      "pid" : 4242,
+      "workload_category" : "background_process",
+      "nice_value" : 0
+    }
+  ]
+}
+"""
+            with open(snap_path, "w", encoding="utf-8") as f:
+                f.write(tricky_json)
+
+            res = run_gov("recommend-all", "--input", snap_path, "--history", audit)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("PID 4242", res.stdout)
+            self.assertNotIn("PID 999", res.stdout)
+
+            records = read_audit(audit)
+            self.assertEqual(len(records), 1)
+            rec = records[0]
+            self.assertEqual(rec["pid"], 4242)
+            self.assertEqual(rec["previous_nice"], 0)
+            self.assertEqual(rec["recommended_nice"] if "recommended_nice" in rec else rec["requested_nice"], 10)
+            # Consistent dry-run schema: resulting_nice must equal previous_nice
+            self.assertEqual(rec["resulting_nice"], rec["previous_nice"])
+            self.assertIn("decoy", rec["process_name"])
+            self.assertIn('"pid": 999', rec["process_name"])
+        finally:
+            os.unlink(audit)
+            os.unlink(snap_path)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

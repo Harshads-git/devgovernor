@@ -57,6 +57,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <signal.h>
+#include <limits.h>
 
 #include "proc_util.h"
 #include "cfs_weights.h"
@@ -514,42 +515,189 @@ static int cmd_set_nice(int pid, int target_nice, int auto_yes,
 }
 
 /* ============================================================
- * Minimal JSON helpers (no external library)
- * Parses the flat JSON objects emitted by Module 1's processes.json.
+ * Strict Integer & Hardened JSON Helpers (no external library)
+ * Handles arbitrary whitespace, escaped quotes, nested values,
+ * and decoy substring keys inside string literals.
  * ============================================================ */
 
-static const char *json_find_key(const char *haystack, const char *key) {
-    char needle[128];
-    snprintf(needle, sizeof(needle), "\"%s\":", key);
-    return strstr(haystack, needle);
+static int parse_strict_int(const char *str, int *out) {
+    if (!str || *str == '\0') return -1;
+    errno = 0;
+    char *endptr = NULL;
+    long val = strtol(str, &endptr, 10);
+    if (errno != 0 || endptr == str || *endptr != '\0' ||
+        val < INT_MIN || val > INT_MAX) {
+        return -1;
+    }
+    *out = (int)val;
+    return 0;
+}
+
+static const char *json_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+static const char *json_skip_string(const char *p) {
+    if (*p != '"') return p;
+    p++;
+    while (*p != '\0') {
+        if (*p == '\\' && p[1] != '\0') {
+            p += 2;
+            continue;
+        }
+        if (*p == '"') {
+            return p + 1;
+        }
+        p++;
+    }
+    return p;
+}
+
+static const char *json_skip_value(const char *p) {
+    p = json_skip_ws(p);
+    if (*p == '"') return json_skip_string(p);
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        int in_str = 0;
+        while (*p != '\0') {
+            if (in_str) {
+                if (*p == '\\' && p[1] != '\0') {
+                    p += 2;
+                    continue;
+                }
+                if (*p == '"') in_str = 0;
+            } else {
+                if (*p == '"') in_str = 1;
+                else if (*p == '{' || *p == '[') depth++;
+                else if (*p == '}' || *p == ']') {
+                    depth--;
+                    if (depth == 0) return p + 1;
+                }
+            }
+            p++;
+        }
+        return p;
+    }
+    while (*p != '\0' && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return p;
+}
+
+static int json_parse_string_raw(const char **pp, char *out, size_t out_len) {
+    const char *p = json_skip_ws(*pp);
+    if (*p != '"') return 0;
+    p++;
+
+    size_t i = 0;
+    while (*p != '\0' && *p != '"') {
+        char ch;
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0') return 0;
+            switch (*p) {
+                case '"':  ch = '"';  p++; break;
+                case '\\': ch = '\\'; p++; break;
+                case '/':  ch = '/';  p++; break;
+                case 'b':  ch = '\b'; p++; break;
+                case 'f':  ch = '\f'; p++; break;
+                case 'n':  ch = '\n'; p++; break;
+                case 'r':  ch = '\r'; p++; break;
+                case 't':  ch = '\t'; p++; break;
+                case 'u': {
+                    unsigned int code = 0;
+                    p++;
+                    int valid = 1;
+                    for (int h = 0; h < 4; h++) {
+                        if (*p == '\0' || !isxdigit((unsigned char)*p)) {
+                            valid = 0;
+                            break;
+                        }
+                        code <<= 4;
+                        if (*p >= '0' && *p <= '9') code |= (unsigned int)(*p - '0');
+                        else if (*p >= 'a' && *p <= 'f') code |= (unsigned int)(*p - 'a' + 10);
+                        else code |= (unsigned int)(*p - 'A' + 10);
+                        p++;
+                    }
+                    if (!valid) return 0;
+                    ch = (code < 0x80) ? (char)code : '?';
+                    break;
+                }
+                default:
+                    ch = *p++;
+                    break;
+            }
+        } else {
+            ch = *p++;
+        }
+
+        if (out && i + 1 < out_len) {
+            out[i++] = ch;
+        }
+    }
+
+    if (*p != '"') return 0;
+    if (out && out_len > 0) out[i] = '\0';
+    *pp = p + 1;
+    return 1;
+}
+
+/* Walk top-level key/value pairs inside a JSON object and return pointer to value. */
+static const char *json_find_value(const char *obj, const char *target_key) {
+    const char *p = json_skip_ws(obj);
+    if (*p != '{') return NULL;
+    p++;
+
+    while (*p != '\0') {
+        p = json_skip_ws(p);
+        if (*p == '}' || *p == '\0') break;
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+
+        char key_buf[128];
+        if (!json_parse_string_raw(&p, key_buf, sizeof(key_buf))) {
+            return NULL;
+        }
+
+        p = json_skip_ws(p);
+        if (*p != ':') return NULL;
+        p = json_skip_ws(p + 1);
+
+        if (strcmp(key_buf, target_key) == 0) {
+            return p;
+        }
+
+        p = json_skip_value(p);
+    }
+    return NULL;
 }
 
 static int json_get_int(const char *obj, const char *key, int *out) {
-    const char *p = json_find_key(obj, key);
-    if (!p) return 0;
-    p += strlen(key) + 3;  /* skip "key": */
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p == '\0') return 0;
+    const char *p = json_find_value(obj, key);
+    if (!p || strncmp(p, "null", 4) == 0) return 0;
+
+    errno = 0;
     char *endptr = NULL;
     long v = strtol(p, &endptr, 10);
-    if (endptr == p) return 0;
+    if (errno != 0 || endptr == p || v < INT_MIN || v > INT_MAX) return 0;
+
+    /* Reject trailing junk like "123abc" or "12.5" */
+    const char *after = json_skip_ws(endptr);
+    if (*after != ',' && *after != '}' && *after != '\0') return 0;
+
     *out = (int)v;
     return 1;
 }
 
 static int json_get_str(const char *obj, const char *key,
                         char *out, size_t out_len) {
-    const char *p = json_find_key(obj, key);
+    const char *p = json_find_value(obj, key);
     if (!p) return 0;
-    p += strlen(key) + 3;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '"') return 0;
-    p++;
-    size_t i = 0;
-    while (*p && *p != '"' && i < out_len - 1)
-        out[i++] = *p++;
-    out[i] = '\0';
-    return 1;
+    return json_parse_string_raw(&p, out, out_len);
 }
 
 /* ============================================================
@@ -659,15 +807,17 @@ static int cmd_recommend_all(const char *input_path, const char *audit_path) {
     printf("    Input: %s\n\n", input_path);
 
     /*
-     * Streaming JSON object parser:
-     * We accumulate text between '{' and matching '}' belonging to each
-     * process entry inside the "processes" array.
+     * String-aware streaming JSON object parser:
+     * Skips string literals and escaped quotes when tracking brace depth so
+     * process names containing '{', '}', or '\"' cannot corrupt boundaries.
      */
     char obj_buf[MAX_LINE_LEN * 8];
     int  obj_buf_len      = 0;
     int  in_processes     = 0;
     int  brace_depth      = 0;
     int  top_brace_seen   = 0;
+    int  in_string        = 0;
+    int  escaped          = 0;
     int  rec_count        = 0;
     int  boost_count      = 0;
     int  throttle_count   = 0;
@@ -677,35 +827,64 @@ static int cmd_recommend_all(const char *input_path, const char *audit_path) {
     char line[MAX_LINE_LEN];
     while (fgets(line, sizeof(line), f)) {
         if (!in_processes) {
-            if (strstr(line, "\"processes\"")) in_processes = 1;
+            const char *k = strstr(line, "\"processes\"");
+            if (k) {
+                const char *after = json_skip_ws(k + strlen("\"processes\""));
+                if (*after == ':') {
+                    in_processes = 1;
+                }
+            }
             continue;
         }
 
         for (int ci = 0; line[ci] != '\0'; ci++) {
             char c = line[ci];
 
-            if (c == '{') {
-                if (!top_brace_seen) top_brace_seen = 1;
-                brace_depth++;
+            if (top_brace_seen && obj_buf_len < (int)sizeof(obj_buf) - 1) {
+                obj_buf[obj_buf_len++] = c;
             }
 
-            if (top_brace_seen && obj_buf_len < (int)sizeof(obj_buf) - 1)
-                obj_buf[obj_buf_len++] = c;
+            if (in_string) {
+                if (escaped) {
+                    escaped = 0;
+                } else if (c == '\\') {
+                    escaped = 1;
+                } else if (c == '"') {
+                    in_string = 0;
+                }
+                continue;
+            }
 
-            if (c == '}' && top_brace_seen) {
+            if (c == '"') {
+                in_string = 1;
+                continue;
+            }
+
+            if (c == '{') {
+                if (!top_brace_seen) {
+                    top_brace_seen = 1;
+                    obj_buf_len = 0;
+                    obj_buf[obj_buf_len++] = c;
+                }
+                brace_depth++;
+            } else if (c == ']' && !top_brace_seen) {
+                /* End of "processes" array */
+                in_processes = 0;
+                break;
+            } else if (c == '}' && top_brace_seen) {
                 brace_depth--;
                 if (brace_depth == 0) {
                     obj_buf[obj_buf_len] = '\0';
 
                     ProcessRec r;
                     memset(&r, 0, sizeof(r));
-                    json_get_int(obj_buf, "pid",  &r.pid);
-                    json_get_str(obj_buf, "name", r.name, sizeof(r.name));
+                    int has_pid = json_get_int(obj_buf, "pid", &r.pid);
+                    int has_name = json_get_str(obj_buf, "name", r.name, sizeof(r.name));
                     json_get_str(obj_buf, "workload_category",
                                  r.category, sizeof(r.category));
                     json_get_int(obj_buf, "nice_value", &r.nice);
 
-                    if (r.pid <= 1 || r.name[0] == '\0') {
+                    if (!has_pid || !has_name || r.pid <= 1 || r.name[0] == '\0') {
                         obj_buf_len    = 0;
                         top_brace_seen = 0;
                         continue;
@@ -726,8 +905,9 @@ static int cmd_recommend_all(const char *input_path, const char *audit_path) {
                     else if (strcmp(r.action, "baseline") == 0) baseline_count++;
                     else nochange_count++;
 
+                    /* Consistent dry-run schema: resulting_nice == previous_nice */
                     log_action(audit_path, r.pid, r.name, r.nice,
-                               r.recommended_nice, r.nice, 0,
+                               r.recommended_nice, r.nice, 1,
                                "recommend", "recommendation", r.rationale);
 
                     obj_buf_len    = 0;
@@ -804,55 +984,106 @@ int main(int argc, char *argv[]) {
     const char *input_path = NULL;
     int         auto_yes   = 0;
 
-    /* Parse global flags */
+    if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
+        print_usage(argv[0]);
+        return 0;
+    }
+
+    /* Separate flags (accepted in any position) from positional arguments.
+     * Negative integers like "-5" or "-25" are treated as positionals. */
+    const char *pos[4] = {0};
+    int pos_count = 0;
+
     for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--history") == 0 && i + 1 < argc) {
+        const char *arg = argv[i];
+        int is_negative_number =
+            (arg[0] == '-' && isdigit((unsigned char)arg[1]));
+
+        if (strcmp(arg, "--history") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: '--history' requires a file path\n");
+                return 1;
+            }
             audit_path = argv[++i];
-        } else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) {
+        } else if (strcmp(arg, "--input") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: '--input' requires a file path\n");
+                return 1;
+            }
             input_path = argv[++i];
-        } else if (strcmp(argv[i], "--yes") == 0 ||
-                   strcmp(argv[i], "-y")    == 0) {
+        } else if (strcmp(arg, "--yes") == 0 || strcmp(arg, "-y") == 0) {
             auto_yes = 1;
+        } else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else if (arg[0] == '-' && !is_negative_number) {
+            fprintf(stderr, "Error: Unknown option '%s'\n", arg);
+            print_usage(argv[0]);
+            return 1;
+        } else {
+            if (pos_count >= 4) {
+                fprintf(stderr, "Error: Too many positional arguments\n");
+                return 1;
+            }
+            pos[pos_count++] = arg;
         }
     }
 
     /* Route commands */
     if (strcmp(cmd, "inspect") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Error: 'inspect' requires <PID>\n");
+        if (pos_count != 1) {
+            fprintf(stderr, "Error: 'inspect' requires exactly <PID>\n");
             print_usage(argv[0]);
             return 1;
         }
-        int pid = atoi(argv[2]);
-        if (pid <= 0) {
-            fprintf(stderr, "Error: Invalid PID '%s'\n", argv[2]);
+        int pid = 0;
+        if (parse_strict_int(pos[0], &pid) != 0 || pid <= 0) {
+            fprintf(stderr, "Error: Invalid PID '%s'\n", pos[0]);
             return 1;
         }
         return cmd_inspect(pid, audit_path);
 
     } else if (strcmp(cmd, "evaluate") == 0) {
-        if (argc < 4) {
+        if (pos_count != 2) {
             fprintf(stderr,
-                    "Error: 'evaluate' requires <PID> and <TARGET_NICE>\n");
+                    "Error: 'evaluate' requires exactly <PID> and <TARGET_NICE>\n");
             print_usage(argv[0]);
             return 1;
         }
-        int pid         = atoi(argv[2]);
-        int target_nice = atoi(argv[3]);
+        int pid = 0, target_nice = 0;
+        if (parse_strict_int(pos[0], &pid) != 0) {
+            fprintf(stderr, "Error: Invalid PID '%s'\n", pos[0]);
+            return 1;
+        }
+        if (parse_strict_int(pos[1], &target_nice) != 0) {
+            fprintf(stderr, "Error: Invalid nice value '%s'\n", pos[1]);
+            return 1;
+        }
         return cmd_evaluate(pid, target_nice, audit_path);
 
     } else if (strcmp(cmd, "set-nice") == 0) {
-        if (argc < 4) {
+        if (pos_count != 2) {
             fprintf(stderr,
-                    "Error: 'set-nice' requires <PID> and <TARGET_NICE>\n");
+                    "Error: 'set-nice' requires exactly <PID> and <TARGET_NICE>\n");
             print_usage(argv[0]);
             return 1;
         }
-        int pid         = atoi(argv[2]);
-        int target_nice = atoi(argv[3]);
+        int pid = 0, target_nice = 0;
+        if (parse_strict_int(pos[0], &pid) != 0) {
+            fprintf(stderr, "Error: Invalid PID '%s'\n", pos[0]);
+            return 1;
+        }
+        if (parse_strict_int(pos[1], &target_nice) != 0) {
+            fprintf(stderr, "Error: Invalid nice value '%s'\n", pos[1]);
+            return 1;
+        }
         return cmd_set_nice(pid, target_nice, auto_yes, audit_path);
 
     } else if (strcmp(cmd, "recommend-all") == 0) {
+        if (pos_count != 0) {
+            fprintf(stderr, "Error: 'recommend-all' does not accept positional arguments\n");
+            return 1;
+        }
         if (!input_path) {
             fprintf(stderr,
                     "Error: 'recommend-all' requires --input <processes.json>\n");
@@ -860,10 +1091,6 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         return cmd_recommend_all(input_path, audit_path);
-
-    } else if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
-        print_usage(argv[0]);
-        return 0;
 
     } else {
         fprintf(stderr, "Unknown command: '%s'\n", cmd);
