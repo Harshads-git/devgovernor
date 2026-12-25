@@ -169,6 +169,7 @@ function getFriendlyAppName(rawName, category) {
 
 let currentProcessData = null;
 let currentActionsData = [];
+let csrfToken = null;
 let sortColumn = "cpu_percent";
 let sortAscending = false;
 let autoRefreshTimer = null;
@@ -620,6 +621,17 @@ DRY-RUN RESULT   : No modifications were applied to live operating system.`
   );
 };
 
+async function ensureCsrfToken() {
+  if (csrfToken) return csrfToken;
+  const res = await fetch("/api/status");
+  if (!res.ok) return null;
+  const status = await res.json();
+  if (status && status.csrf_token) {
+    csrfToken = status.csrf_token;
+  }
+  return csrfToken;
+}
+
 window.runSimSetNice = async function() {
   const pid = parseInt(document.getElementById("sim-pid").value);
   const targetNice = parseInt(document.getElementById("sim-target-nice").value);
@@ -631,36 +643,32 @@ window.runSimSetNice = async function() {
   logToConsole(`[DevGovernor] Applying setpriority(PRIO_PROCESS, ${pid}, ${targetNice})...`);
 
   try {
+    const token = await ensureCsrfToken();
+    const headers = { "Content-Type": "application/json" };
+    if (token) headers["X-CSRF-Token"] = token;
+
     const res = await fetch("/api/set-nice", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ pid, nice: targetNice })
     });
 
     const json = await res.json();
     if (res.ok && json.success) {
-      logToConsole(`SUCCESS: Process priority updated!
-Result: Nice value set to ${targetNice}.
+      const modeLabel = json.mode === "live"
+        ? "LIVE KERNEL SYSCALL"
+        : "SIMULATED (NOT APPLIED TO KERNEL)";
+      logToConsole(`SUCCESS [${modeLabel}]:
+Result: Nice value target ${targetNice}.
 Message: ${json.message}`);
-      // Record action locally
-      currentActionsData.push({
-        timestamp: new Date().toISOString(),
-        pid: pid,
-        process_name: "target_process",
-        action_type: "set_nice",
-        status: "success",
-        previous_nice: 0,
-        resulting_nice: targetNice,
-        message: json.message
-      });
-      renderActionHistory();
       fetchData();
     } else {
-      logToConsole(`FAILED: ${json.error || json.message}`);
+      if (res.status === 403) csrfToken = null;
+      logToConsole(`FAILED (HTTP ${res.status}): ${json.error || json.message}`);
     }
   } catch (err) {
-    // Client-side simulation fallback
-    logToConsole(`[Simulated Success] Priority change simulated on client: PID ${pid} set to nice ${targetNice}.`);
+    // Client-side static fallback (e.g., GitHub Pages)
+    logToConsole(`[SIMULATED — STATIC DEMO] Priority change simulated locally: PID ${pid} -> nice ${targetNice}. No OS process was modified.`);
   }
 };
 

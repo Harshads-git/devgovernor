@@ -20,6 +20,7 @@ test: build
 	python3 tests/test_monitor.py
 	python3 tests/test_governor.py
 	python3 tests/test_dashboard.py
+	python3 tests/test_web_api.py
 
 demo: build
 	bash scripts/demo.sh
