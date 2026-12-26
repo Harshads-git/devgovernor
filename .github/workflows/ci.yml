@@ -8,6 +8,35 @@ on:
 
 jobs:
   build-and-test:
+    name: Build (-Werror) & Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies and jsonschema
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc make
+          python3 -m pip install --quiet jsonschema
+
+      - name: Build C modules with -Werror
+        run: |
+          make -C module1_monitor CFLAGS="-Wall -Wextra -Werror -O2 -std=c99 -D_POSIX_C_SOURCE=200809L -I../common"
+          make -C module2_governor CFLAGS="-Wall -Wextra -Werror -O2 -std=c99 -D_POSIX_C_SOURCE=200809L -I../common"
+
+      - name: Run full test suite and schema contract validation
+        env:
+          REQUIRE_JSONSCHEMA: "1"
+        run: make test
+
+  sanitizers-asan-ubsan:
+    name: ASan + UBSan Memory & UB Checks
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -18,8 +47,38 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y gcc make python3
 
-      - name: Build C modules
-        run: make
+      - name: Build and test C modules under AddressSanitizer & UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: make test-asan
 
-      - name: Run automated test suite
-        run: make test
+  static-analysis-and-lint:
+    name: Static Analysis (cppcheck, ruff, node)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install cppcheck and ruff
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y cppcheck
+          python3 -m pip install --quiet ruff
+
+      - name: Run cppcheck on C sources
+        run: |
+          cppcheck --enable=warning,performance,portability --std=c99 \
+            --error-exitcode=1 --inline-suppr --suppress=missingIncludeSystem \
+            -Icommon common/ module1_monitor/monitor.c module2_governor/governor.c
+
+      - name: Run ruff on Python sources
+        run: ruff check .
+
+      - name: Check frontend JavaScript syntax
+        run: node --check web/app.js

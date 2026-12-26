@@ -147,7 +147,7 @@ def load_action_history(filepath, max_records=15):
 
     try:
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            for line_no, raw_line in enumerate(f, start=1):
+            for raw_line in f:
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -829,6 +829,8 @@ def main():
             proc_data, err = load_process_data(args.input)
             actions, hist_warn = load_action_history(args.history)
 
+            if hist_warn:
+                print(f"[History Warning] {hist_warn}", file=sys.stderr)
             if err:
                 if not args.no_clear:
                     print("\033[2J\033[H", end="")

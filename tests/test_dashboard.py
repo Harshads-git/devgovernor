@@ -50,7 +50,6 @@ Validates:
 
 import os
 import sys
-import json
 import tempfile
 import unittest
 

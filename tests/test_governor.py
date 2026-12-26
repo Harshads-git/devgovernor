@@ -26,11 +26,9 @@ Tests:
 """
 
 import os
-import sys
 import json
 import subprocess
 import tempfile
-import signal
 import time
 import unittest
 
