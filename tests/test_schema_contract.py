@@ -93,6 +93,26 @@ def validate_snapshot_strict(data, schema):
     if not isinstance(data["processes"], list):
         raise ValueError("processes must be an array")
 
+    if "pressure" in data and data["pressure"] is not None:
+        pressure = data["pressure"]
+        if not isinstance(pressure, dict):
+            raise ValueError("pressure must be an object or null")
+        for res_name in ("cpu", "memory", "io"):
+            if res_name in pressure and pressure[res_name] is not None:
+                res_obj = pressure[res_name]
+                if not isinstance(res_obj, dict):
+                    raise ValueError(f"pressure.{res_name} must be an object or null")
+                for kind in ("some", "full"):
+                    if kind in res_obj and res_obj[kind] is not None:
+                        m = res_obj[kind]
+                        if not isinstance(m, dict):
+                            raise ValueError(f"pressure.{res_name}.{kind} must be an object or null")
+                        for fld in ("avg10", "avg60", "avg300"):
+                            if fld not in m or not _is_num(m[fld]) or m[fld] < 0:
+                                raise ValueError(f"pressure.{res_name}.{kind}.{fld} invalid")
+                        if "total_us" not in m or not _is_int(m["total_us"]) or m["total_us"] < 0:
+                            raise ValueError(f"pressure.{res_name}.{kind}.total_us invalid")
+
     proc_required = schema["properties"]["processes"]["items"]["required"]
     for idx, p in enumerate(data["processes"]):
         if not isinstance(p, dict):

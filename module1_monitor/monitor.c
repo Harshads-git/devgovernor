@@ -575,12 +575,34 @@ static void calculate_cpu_usage(const ProcessList *sample1,
     free(slots);
 }
 
+static void write_psi_metric_json(FILE *f, const DevGovPsiMetric *m) {
+    if (!m->available) {
+        fprintf(f, "null");
+        return;
+    }
+    fprintf(f,
+            "{\"avg10\": %.2f, \"avg60\": %.2f, \"avg300\": %.2f, \"total_us\": %llu}",
+            m->avg10, m->avg60, m->avg300, m->total_us);
+}
+
+static void write_psi_resource_json(FILE *f, const char *name, const DevGovPsiResource *r, int comma) {
+    if (!r->available) {
+        fprintf(f, "    \"%s\": null%s\n", name, comma ? "," : "");
+        return;
+    }
+    fprintf(f, "    \"%s\": {\"some\": ", name);
+    write_psi_metric_json(f, &r->some);
+    fprintf(f, ", \"full\": ");
+    write_psi_metric_json(f, &r->full);
+    fprintf(f, "}%s\n", comma ? "," : "");
+}
+
 /* Durably & atomically write JSON snapshot conforming to shared/schema.json.
  * Writes to <output_path>.tmp, checks ferror()/fflush()/fsync()/fclose(),
  * and only then calls POSIX rename(). On any error, removes the .tmp file.
  */
 static int export_json_snapshot(const char *output_path, const ProcessList *procs,
-                                double sample_interval) {
+                                double sample_interval, const DevGovPsiSnapshot *psi) {
     char tmp_path[MAX_PATH_LEN + 16];
     int path_len = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", output_path);
     if (path_len < 0 || (size_t)path_len >= sizeof(tmp_path)) {
@@ -606,6 +628,15 @@ static int export_json_snapshot(const char *output_path, const ProcessList *proc
     fprintf(f, "  \"timestamp\": \"%s\",\n", time_str);
     fprintf(f, "  \"sampling_interval_seconds\": %.2f,\n", sample_interval);
     fprintf(f, "  \"process_count\": %zu,\n", procs->count);
+    if (psi && psi->available) {
+        fprintf(f, "  \"pressure\": {\n");
+        write_psi_resource_json(f, "cpu", &psi->cpu, 1);
+        write_psi_resource_json(f, "memory", &psi->memory, 1);
+        write_psi_resource_json(f, "io", &psi->io, 0);
+        fprintf(f, "  },\n");
+    } else {
+        fprintf(f, "  \"pressure\": null,\n");
+    }
     fprintf(f, "  \"processes\": [\n");
 
     for (size_t i = 0; i < procs->count; i++) {
@@ -822,8 +853,12 @@ int main(int argc, char *argv[]) {
         /* Compute CPU utilization across the two samples (O(n) hash lookup) */
         calculate_cpu_usage(&sample1, &sample2, elapsed_sec);
 
+        /* Sample kernel Pressure Stall Information (gracefully null if unsupported) */
+        DevGovPsiSnapshot psi;
+        devgov_read_psi_snapshot(&psi);
+
         /* Export JSON durably & atomically */
-        if (export_json_snapshot(output_file, &sample2, elapsed_sec) == 0) {
+        if (export_json_snapshot(output_file, &sample2, elapsed_sec, &psi) == 0) {
             printf("[DevGovernor Monitor] Snapshot written (%zu processes, %.2fs elapsed)\n",
                    sample2.count, elapsed_sec);
         } else {

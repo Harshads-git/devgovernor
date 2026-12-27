@@ -122,3 +122,64 @@ int devgov_format_utc_iso8601(char *buf, size_t buf_len) {
     if (!gmtime_r(&now, &tm_utc)) return -1;
     return strftime(buf, buf_len, "%Y-%m-%dT%H:%M:%SZ", &tm_utc) > 0 ? 0 : -1;
 }
+
+static int parse_psi_line(const char *line, const char *kind, DevGovPsiMetric *metric_out) {
+    size_t klen = strlen(kind);
+    if (strncmp(line, kind, klen) != 0 || (line[klen] != ' ' && line[klen] != '\t')) {
+        return 0;
+    }
+
+    double avg10 = 0.0, avg60 = 0.0, avg300 = 0.0;
+    unsigned long long total = 0;
+    int scanned = sscanf(line + klen,
+                         " avg10=%lf avg60=%lf avg300=%lf total=%llu",
+                         &avg10, &avg60, &avg300, &total);
+    if (scanned == 4 && avg10 >= 0.0 && avg60 >= 0.0 && avg300 >= 0.0) {
+        metric_out->avg10 = avg10;
+        metric_out->avg60 = avg60;
+        metric_out->avg300 = avg300;
+        metric_out->total_us = total;
+        metric_out->available = 1;
+        return 1;
+    }
+    return 0;
+}
+
+int devgov_read_psi_file(const char *path, DevGovPsiResource *out) {
+    if (!path || !out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (parse_psi_line(line, "some", &out->some)) {
+            out->available = 1;
+        } else if (parse_psi_line(line, "full", &out->full)) {
+            out->available = 1;
+        }
+    }
+
+    fclose(f);
+    return out->available ? 0 : -1;
+}
+
+int devgov_read_psi_snapshot(DevGovPsiSnapshot *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    if (devgov_read_psi_file("/proc/pressure/cpu", &out->cpu) == 0) {
+        out->available = 1;
+    }
+    if (devgov_read_psi_file("/proc/pressure/memory", &out->memory) == 0) {
+        out->available = 1;
+    }
+    if (devgov_read_psi_file("/proc/pressure/io", &out->io) == 0) {
+        out->available = 1;
+    }
+
+    return out->available ? 0 : -1;
+}

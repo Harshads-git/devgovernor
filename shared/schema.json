@@ -26,6 +26,15 @@
       "type": "integer",
       "minimum": 0
     },
+    "pressure": {
+      "type": ["object", "null"],
+      "description": "Linux Pressure Stall Information (PSI) from /proc/pressure/{cpu,memory,io}",
+      "properties": {
+        "cpu": { "$ref": "#/$defs/psiResource" },
+        "memory": { "$ref": "#/$defs/psiResource" },
+        "io": { "$ref": "#/$defs/psiResource" }
+      }
+    },
     "processes": {
       "type": "array",
       "items": {
@@ -88,6 +97,25 @@
             ]
           }
         }
+      }
+    }
+  },
+  "$defs": {
+    "psiMetric": {
+      "type": ["object", "null"],
+      "required": ["avg10", "avg60", "avg300", "total_us"],
+      "properties": {
+        "avg10": { "type": "number", "minimum": 0.0 },
+        "avg60": { "type": "number", "minimum": 0.0 },
+        "avg300": { "type": "number", "minimum": 0.0 },
+        "total_us": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "psiResource": {
+      "type": ["object", "null"],
+      "properties": {
+        "some": { "$ref": "#/$defs/psiMetric" },
+        "full": { "$ref": "#/$defs/psiMetric" }
       }
     }
   }

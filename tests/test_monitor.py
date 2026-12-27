@@ -246,6 +246,38 @@ class TestMonitorReliability(unittest.TestCase):
                 if os.path.exists(path):
                     os.remove(path)
 
+    def test_psi_pressure_snapshot_field(self):
+        """Verify pressure field matches /proc/pressure availability on this host."""
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+            tmp_out = tf.name
+        try:
+            res = subprocess.run(
+                [MONITOR_BIN, "--output", tmp_out, "--oneshot"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            with open(tmp_out, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertIn("pressure", data)
+            if os.path.exists("/proc/pressure/cpu"):
+                pressure = data["pressure"]
+                self.assertIsInstance(pressure, dict)
+                for res_name in ("cpu", "memory", "io"):
+                    self.assertIn(res_name, pressure)
+                cpu_some = pressure["cpu"]["some"]
+                for key in ("avg10", "avg60", "avg300", "total_us"):
+                    self.assertIn(key, cpu_some)
+                    self.assertGreaterEqual(cpu_some[key], 0)
+            else:
+                self.assertIsNone(data["pressure"])
+        finally:
+            for path in (tmp_out, tmp_out + ".tmp"):
+                if os.path.exists(path):
+                    os.remove(path)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

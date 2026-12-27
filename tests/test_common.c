@@ -110,10 +110,64 @@ static void test_proc_util(void) {
     assert(devgov_format_utc_iso8601(ts, 10) == -1);
 }
 
+static void write_temp_text(const char *path, const char *content) {
+    FILE *f = fopen(path, "w");
+    assert(f != NULL);
+    assert(fputs(content, f) != EOF);
+    assert(fclose(f) == 0);
+}
+
+static void test_psi_parser(void) {
+    char full_path[] = "/tmp/devgov_psi_full_XXXXXX";
+    int fd1 = mkstemp(full_path);
+    assert(fd1 >= 0);
+    close(fd1);
+    write_temp_text(full_path,
+                    "some avg10=1.25 avg60=0.50 avg300=0.10 total=123456\n"
+                    "full avg10=0.75 avg60=0.25 avg300=0.05 total=654321\n");
+
+    DevGovPsiResource res;
+    assert(devgov_read_psi_file(full_path, &res) == 0);
+    assert(res.available == 1);
+    assert(res.some.available == 1 && res.full.available == 1);
+    assert(res.some.avg10 > 1.24 && res.some.avg10 < 1.26);
+    assert(res.some.avg60 > 0.49 && res.some.avg60 < 0.51);
+    assert(res.some.avg300 > 0.09 && res.some.avg300 < 0.11);
+    assert(res.some.total_us == 123456ULL);
+    assert(res.full.total_us == 654321ULL);
+    unlink(full_path);
+
+    /* cpu-style some-only file */
+    char some_path[] = "/tmp/devgov_psi_some_XXXXXX";
+    int fd2 = mkstemp(some_path);
+    assert(fd2 >= 0);
+    close(fd2);
+    write_temp_text(some_path, "some avg10=2.00 avg60=1.00 avg300=0.50 total=999\n");
+    assert(devgov_read_psi_file(some_path, &res) == 0);
+    assert(res.some.available == 1 && res.full.available == 0);
+    assert(res.some.total_us == 999ULL);
+    unlink(some_path);
+
+    /* Malformed file returns -1 */
+    char bad_path[] = "/tmp/devgov_psi_bad_XXXXXX";
+    int fd3 = mkstemp(bad_path);
+    assert(fd3 >= 0);
+    close(fd3);
+    write_temp_text(bad_path, "garbage data without psi fields\n");
+    assert(devgov_read_psi_file(bad_path, &res) == -1);
+    assert(res.available == 0);
+    unlink(bad_path);
+
+    /* Nonexistent file returns -1 */
+    assert(devgov_read_psi_file("/tmp/devgov_psi_does_not_exist", &res) == -1);
+    assert(res.available == 0);
+}
+
 int main(void) {
     test_cfs_weights();
     test_json_escape();
     test_proc_util();
+    test_psi_parser();
     printf("[test_common] All common/ C unit tests passed.\n");
     return 0;
 }

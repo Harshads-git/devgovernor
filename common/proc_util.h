@@ -48,4 +48,38 @@ int devgov_read_proc_nice(int pid, int *nice_out);
  */
 int devgov_format_utc_iso8601(char *buf, size_t buf_len);
 
+/* Linux Pressure Stall Information (PSI) metrics from /proc/pressure/{cpu,memory,io} */
+typedef struct {
+    double avg10;
+    double avg60;
+    double avg300;
+    unsigned long long total_us;
+    int available; /* 1 if this stall line (some/full) was parsed */
+} DevGovPsiMetric;
+
+typedef struct {
+    DevGovPsiMetric some;
+    DevGovPsiMetric full; /* Unavailable on /proc/pressure/cpu on many kernels */
+    int available;        /* 1 if at least one metric line was parsed */
+} DevGovPsiResource;
+
+typedef struct {
+    DevGovPsiResource cpu;
+    DevGovPsiResource memory;
+    DevGovPsiResource io;
+    int available; /* 1 if at least one PSI file was readable */
+} DevGovPsiSnapshot;
+
+/**
+ * Parse a single Linux PSI file (e.g. /proc/pressure/memory).
+ * Returns 0 if at least one valid "some"/"full" line was parsed, -1 otherwise.
+ */
+int devgov_read_psi_file(const char *path, DevGovPsiResource *out);
+
+/**
+ * Read system-wide CPU, memory, and I/O PSI metrics from /proc/pressure/.
+ * Returns 0 if at least one resource file was readable, -1 if PSI is unavailable.
+ */
+int devgov_read_psi_snapshot(DevGovPsiSnapshot *out);
+
 #endif /* DEVGOV_PROC_UTIL_H */
