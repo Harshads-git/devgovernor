@@ -71,6 +71,18 @@ int devgov_read_proc_status(int pid, DevGovProcStatus *out) {
                 out->memory_mb = (double)rss_kb / 1024.0;
                 out->memory_available = 1;
             }
+        } else if (strncmp(line, "voluntary_ctxt_switches:", 24) == 0) {
+            unsigned long long count = 0;
+            if (sscanf(line + 24, "%llu", &count) == 1) {
+                out->voluntary_ctxt_switches = count;
+                out->vol_ctxt_available = 1;
+            }
+        } else if (strncmp(line, "nonvoluntary_ctxt_switches:", 27) == 0) {
+            unsigned long long count = 0;
+            if (sscanf(line + 27, "%llu", &count) == 1) {
+                out->nonvoluntary_ctxt_switches = count;
+                out->nonvol_ctxt_available = 1;
+            }
         }
     }
 
@@ -182,4 +194,106 @@ int devgov_read_psi_snapshot(DevGovPsiSnapshot *out) {
     }
 
     return out->available ? 0 : -1;
+}
+
+static void strip_trailing_eol(char *s) {
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r')) {
+        s[--len] = '\0';
+    }
+}
+
+int devgov_parse_cgroup_file(const char *path, char *out, size_t out_len) {
+    if (!path || !out || out_len == 0) return -1;
+    out[0] = '\0';
+
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+
+    char line[DEVGOV_MAX_PATH_LEN];
+    char fallback[DEVGOV_MAX_CGROUP_LEN] = {0};
+    int found_v2 = 0;
+
+    while (fgets(line, sizeof(line), f)) {
+        strip_trailing_eol(line);
+        if (strncmp(line, "0::", 3) == 0) {
+            devgov_copy_str(out, out_len, line + 3);
+            found_v2 = 1;
+            break;
+        }
+        if (fallback[0] == '\0') {
+            const char *c1 = strchr(line, ':');
+            const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+            if (c2 && c2[1] != '\0') {
+                devgov_copy_str(fallback, sizeof(fallback), c2 + 1);
+            }
+        }
+    }
+
+    fclose(f);
+
+    if (found_v2 && out[0] != '\0') {
+        return 0;
+    }
+    if (fallback[0] != '\0') {
+        devgov_copy_str(out, out_len, fallback);
+        return 0;
+    }
+    return -1;
+}
+
+int devgov_read_proc_cgroup(int pid, char *out, size_t out_len) {
+    if (pid <= 0 || !out || out_len == 0) return -1;
+    char path[DEVGOV_MAX_PATH_LEN];
+    int path_len = snprintf(path, sizeof(path), "/proc/%d/cgroup", pid);
+    if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
+        return -1;
+    }
+    return devgov_parse_cgroup_file(path, out, out_len);
+}
+
+int devgov_parse_io_file(const char *path, DevGovProcIo *out) {
+    if (!path || !out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+
+    char line[256];
+    int parsed_any = 0;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long val = 0;
+        if (strncmp(line, "rchar:", 6) == 0 && sscanf(line + 6, "%llu", &val) == 1) {
+            out->rchar = val;
+            parsed_any = 1;
+        } else if (strncmp(line, "wchar:", 6) == 0 && sscanf(line + 6, "%llu", &val) == 1) {
+            out->wchar = val;
+            parsed_any = 1;
+        } else if (strncmp(line, "read_bytes:", 11) == 0 && sscanf(line + 11, "%llu", &val) == 1) {
+            out->read_bytes = val;
+            parsed_any = 1;
+        } else if (strncmp(line, "write_bytes:", 12) == 0 && sscanf(line + 12, "%llu", &val) == 1) {
+            out->write_bytes = val;
+            parsed_any = 1;
+        }
+    }
+
+    fclose(f);
+    out->available = parsed_any;
+    return parsed_any ? 0 : -1;
+}
+
+int devgov_read_proc_io(int pid, DevGovProcIo *out) {
+    if (pid <= 0 || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    char path[DEVGOV_MAX_PATH_LEN];
+    int path_len = snprintf(path, sizeof(path), "/proc/%d/io", pid);
+    if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
+        return -1;
+    }
+    return devgov_parse_io_file(path, out);
 }

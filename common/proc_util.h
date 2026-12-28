@@ -12,6 +12,7 @@
 
 #define DEVGOV_MAX_NAME_LEN 256
 #define DEVGOV_MAX_PATH_LEN 512
+#define DEVGOV_MAX_CGROUP_LEN 256
 
 typedef struct {
     char name[DEVGOV_MAX_NAME_LEN];
@@ -19,7 +20,20 @@ typedef struct {
     int ppid;
     double memory_mb;
     int memory_available; /* 1 if VmRSS was present and parsed, 0 otherwise */
+    unsigned long long voluntary_ctxt_switches;
+    unsigned long long nonvoluntary_ctxt_switches;
+    int vol_ctxt_available;    /* 1 if voluntary_ctxt_switches was parsed */
+    int nonvol_ctxt_available; /* 1 if nonvoluntary_ctxt_switches was parsed */
 } DevGovProcStatus;
+
+/* Per-process I/O counters from /proc/<pid>/io (may require ownership/root) */
+typedef struct {
+    unsigned long long rchar;       /* logical bytes read (includes page cache) */
+    unsigned long long wchar;       /* logical bytes written (includes page cache) */
+    unsigned long long read_bytes;  /* storage-layer bytes read */
+    unsigned long long write_bytes; /* storage-layer bytes written */
+    int available;                  /* 1 if /proc/<pid>/io was readable and parsed */
+} DevGovProcIo;
 
 /**
  * Copy a NUL-terminated string safely into dest (always NUL-terminated
@@ -81,5 +95,24 @@ int devgov_read_psi_file(const char *path, DevGovPsiResource *out);
  * Returns 0 if at least one resource file was readable, -1 if PSI is unavailable.
  */
 int devgov_read_psi_snapshot(DevGovPsiSnapshot *out);
+
+/**
+ * Parse a cgroup file (prefers cgroup v2 unified hierarchy "0::<path>",
+ * falls back to first line path after second ':').
+ * Returns 0 on success, -1 if unreadable or empty.
+ */
+int devgov_parse_cgroup_file(const char *path, char *out, size_t out_len);
+
+/** Read /proc/<pid>/cgroup via devgov_parse_cgroup_file(). */
+int devgov_read_proc_cgroup(int pid, char *out, size_t out_len);
+
+/**
+ * Parse a /proc/<pid>/io-formatted file into DevGovProcIo.
+ * Returns 0 if at least one counter was parsed, -1 otherwise (e.g. EACCES).
+ */
+int devgov_parse_io_file(const char *path, DevGovProcIo *out);
+
+/** Read /proc/<pid>/io gracefully (returns -1 on EACCES/ENOENT). */
+int devgov_read_proc_io(int pid, DevGovProcIo *out);
 
 #endif /* DEVGOV_PROC_UTIL_H */

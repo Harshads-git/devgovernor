@@ -158,6 +158,20 @@ class TestMonitorStatFields(unittest.TestCase):
                     self.assertEqual(p["workload_category"], "development_tool")
                 if p["name"].lower().startswith("systemd-journal"):
                     self.assertEqual(p["workload_category"], "background_process")
+
+            # Verify Day 9 telemetry fields on our own spawned sleep process
+            for key in ("voluntary_ctxt_switches", "nonvoluntary_ctxt_switches", "cgroup", "io"):
+                self.assertIn(key, entry)
+            self.assertIsInstance(entry["voluntary_ctxt_switches"], int)
+            self.assertGreaterEqual(entry["voluntary_ctxt_switches"], 0)
+            self.assertIsInstance(entry["nonvoluntary_ctxt_switches"], int)
+            self.assertGreaterEqual(entry["nonvoluntary_ctxt_switches"], 0)
+            if os.path.exists(f"/proc/{proc.pid}/cgroup"):
+                self.assertIsInstance(entry["cgroup"], str)
+            if entry["io"] is not None:
+                for io_key in ("rchar", "wchar", "read_bytes", "write_bytes"):
+                    self.assertIsInstance(entry["io"][io_key], int)
+                    self.assertGreaterEqual(entry["io"][io_key], 0)
         finally:
             proc.terminate()
             proc.wait()

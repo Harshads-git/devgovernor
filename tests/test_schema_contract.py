@@ -144,6 +144,19 @@ def validate_snapshot_strict(data, schema):
         if "starttime_ticks" in p and p["starttime_ticks"] is not None:
             if not _is_int(p["starttime_ticks"]) or p["starttime_ticks"] < 0:
                 raise ValueError(f"processes[{idx}].starttime_ticks invalid")
+        for ctxt_key in ("voluntary_ctxt_switches", "nonvoluntary_ctxt_switches"):
+            if ctxt_key in p and p[ctxt_key] is not None:
+                if not _is_int(p[ctxt_key]) or p[ctxt_key] < 0:
+                    raise ValueError(f"processes[{idx}].{ctxt_key} invalid")
+        if "cgroup" in p and p["cgroup"] is not None and not isinstance(p["cgroup"], str):
+            raise ValueError(f"processes[{idx}].cgroup must be string or null")
+        if "io" in p and p["io"] is not None:
+            io = p["io"]
+            if not isinstance(io, dict):
+                raise ValueError(f"processes[{idx}].io must be object or null")
+            for io_key in ("rchar", "wchar", "read_bytes", "write_bytes"):
+                if io_key not in io or not _is_int(io[io_key]) or io[io_key] < 0:
+                    raise ValueError(f"processes[{idx}].io.{io_key} invalid")
 
 
 def validate_audit_record(record, label):

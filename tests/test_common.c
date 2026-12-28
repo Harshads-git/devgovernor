@@ -163,11 +163,75 @@ static void test_psi_parser(void) {
     assert(res.available == 0);
 }
 
+static void test_cgroup_io_and_ctxt(void) {
+    /* Self status context switches should be readable on Linux */
+    DevGovProcStatus st;
+    assert(devgov_read_proc_status((int)getpid(), &st) == 0);
+    assert(st.vol_ctxt_available == 1);
+    assert(st.nonvol_ctxt_available == 1);
+
+    /* cgroup v2 preferred over v1 lines */
+    char cg_v2[] = "/tmp/devgov_cg_v2_XXXXXX";
+    int fd1 = mkstemp(cg_v2);
+    assert(fd1 >= 0);
+    close(fd1);
+    write_temp_text(cg_v2,
+                    "1:name=systemd:/legacy.slice\n"
+                    "0::/user.slice/user-1000.slice/session-1.scope\n");
+    char cg_buf[DEVGOV_MAX_CGROUP_LEN];
+    assert(devgov_parse_cgroup_file(cg_v2, cg_buf, sizeof(cg_buf)) == 0);
+    assert(strcmp(cg_buf, "/user.slice/user-1000.slice/session-1.scope") == 0);
+    unlink(cg_v2);
+
+    /* cgroup v1 fallback */
+    char cg_v1[] = "/tmp/devgov_cg_v1_XXXXXX";
+    int fd2 = mkstemp(cg_v1);
+    assert(fd2 >= 0);
+    close(fd2);
+    write_temp_text(cg_v1, "12:pids:/docker/abc123\n");
+    assert(devgov_parse_cgroup_file(cg_v1, cg_buf, sizeof(cg_buf)) == 0);
+    assert(strcmp(cg_buf, "/docker/abc123") == 0);
+    unlink(cg_v1);
+
+    /* Missing cgroup file */
+    assert(devgov_parse_cgroup_file("/tmp/devgov_cg_missing", cg_buf, sizeof(cg_buf)) == -1);
+
+    /* Valid /proc/<pid>/io file */
+    char io_file[] = "/tmp/devgov_io_XXXXXX";
+    int fd3 = mkstemp(io_file);
+    assert(fd3 >= 0);
+    close(fd3);
+    write_temp_text(io_file,
+                    "rchar: 1024\n"
+                    "wchar: 2048\n"
+                    "read_bytes: 4096\n"
+                    "write_bytes: 8192\n");
+    DevGovProcIo io;
+    assert(devgov_parse_io_file(io_file, &io) == 0);
+    assert(io.available == 1);
+    assert(io.rchar == 1024ULL);
+    assert(io.wchar == 2048ULL);
+    assert(io.read_bytes == 4096ULL);
+    assert(io.write_bytes == 8192ULL);
+    unlink(io_file);
+
+    /* Malformed I/O file */
+    char io_bad[] = "/tmp/devgov_io_bad_XXXXXX";
+    int fd4 = mkstemp(io_bad);
+    assert(fd4 >= 0);
+    close(fd4);
+    write_temp_text(io_bad, "not valid io data\n");
+    assert(devgov_parse_io_file(io_bad, &io) == -1);
+    assert(io.available == 0);
+    unlink(io_bad);
+}
+
 int main(void) {
     test_cfs_weights();
     test_json_escape();
     test_proc_util();
     test_psi_parser();
+    test_cgroup_io_and_ctxt();
     printf("[test_common] All common/ C unit tests passed.\n");
     return 0;
 }

@@ -86,6 +86,31 @@
             "minimum": 0,
             "description": "Process start time in clock ticks after boot (/proc/[pid]/stat field 22), used for PID-reuse detection"
           },
+          "voluntary_ctxt_switches": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "description": "Voluntary context switches from /proc/[pid]/status"
+          },
+          "nonvoluntary_ctxt_switches": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "description": "Involuntary (preempted) context switches from /proc/[pid]/status"
+          },
+          "cgroup": {
+            "type": ["string", "null"],
+            "description": "Linux cgroup v2 path (or fallback v1 path) from /proc/[pid]/cgroup"
+          },
+          "io": {
+            "type": ["object", "null"],
+            "description": "Per-process I/O byte counters from /proc/[pid]/io (null if restricted)",
+            "required": ["rchar", "wchar", "read_bytes", "write_bytes"],
+            "properties": {
+              "rchar": { "type": "integer", "minimum": 0 },
+              "wchar": { "type": "integer", "minimum": 0 },
+              "read_bytes": { "type": "integer", "minimum": 0 },
+              "write_bytes": { "type": "integer", "minimum": 0 }
+            }
+          },
           "workload_category": {
             "type": "string",
             "enum": [

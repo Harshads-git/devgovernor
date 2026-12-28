@@ -86,6 +86,13 @@ typedef struct {
     int threads_available;    /* 1 if num_threads was readable */
     unsigned long long starttime; /* boot-relative start ticks (stat field 22) */
     int starttime_available;  /* 1 if starttime was readable (PID reuse guard) */
+    unsigned long long vol_ctxt_switches;
+    unsigned long long nonvol_ctxt_switches;
+    int vol_ctxt_available;
+    int nonvol_ctxt_available;
+    char cgroup[DEVGOV_MAX_CGROUP_LEN];
+    int cgroup_available;
+    DevGovProcIo io;
     double cpu_percent;
     int cpu_available;        /* 1 if CPU delta was calculated, 0 otherwise */
     char workload_category[32];
@@ -451,6 +458,15 @@ static int scan_all_processes(ProcessList *list) {
         devgov_copy_str(p->state, sizeof(p->state), status.state);
         p->memory_mb = status.memory_mb;
         p->memory_available = status.memory_available;
+        p->vol_ctxt_switches = status.voluntary_ctxt_switches;
+        p->nonvol_ctxt_switches = status.nonvoluntary_ctxt_switches;
+        p->vol_ctxt_available = status.vol_ctxt_available;
+        p->nonvol_ctxt_available = status.nonvol_ctxt_available;
+
+        /* 1b. Read cgroup v2 path & per-process I/O stats (gracefully optional) */
+        p->cgroup_available =
+            (devgov_read_proc_cgroup(pid, p->cgroup, sizeof(p->cgroup)) == 0);
+        devgov_read_proc_io(pid, &p->io);
 
         /* 2. Read Nice Value via shared helper (clears errno before getpriority) */
         int nice = 0;
@@ -674,6 +690,30 @@ static int export_json_snapshot(const char *output_path, const ProcessList *proc
             fprintf(f, "      \"starttime_ticks\": %llu,\n", p->starttime);
         } else {
             fprintf(f, "      \"starttime_ticks\": null,\n");
+        }
+        if (p->vol_ctxt_available) {
+            fprintf(f, "      \"voluntary_ctxt_switches\": %llu,\n", p->vol_ctxt_switches);
+        } else {
+            fprintf(f, "      \"voluntary_ctxt_switches\": null,\n");
+        }
+        if (p->nonvol_ctxt_available) {
+            fprintf(f, "      \"nonvoluntary_ctxt_switches\": %llu,\n", p->nonvol_ctxt_switches);
+        } else {
+            fprintf(f, "      \"nonvoluntary_ctxt_switches\": null,\n");
+        }
+        if (p->cgroup_available) {
+            fprintf(f, "      \"cgroup\": ");
+            devgov_json_write_string(f, p->cgroup);
+            fprintf(f, ",\n");
+        } else {
+            fprintf(f, "      \"cgroup\": null,\n");
+        }
+        if (p->io.available) {
+            fprintf(f,
+                    "      \"io\": {\"rchar\": %llu, \"wchar\": %llu, \"read_bytes\": %llu, \"write_bytes\": %llu},\n",
+                    p->io.rchar, p->io.wchar, p->io.read_bytes, p->io.write_bytes);
+        } else {
+            fprintf(f, "      \"io\": null,\n");
         }
         fprintf(f, "      \"workload_category\": \"%s\"\n", p->workload_category);
 
