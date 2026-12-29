@@ -226,12 +226,39 @@ static void test_cgroup_io_and_ctxt(void) {
     unlink(io_bad);
 }
 
+static void test_pss_parser(void) {
+    char pss_file[] = "/tmp/devgov_pss_XXXXXX";
+    int fd1 = mkstemp(pss_file);
+    assert(fd1 >= 0);
+    close(fd1);
+    write_temp_text(pss_file,
+                    "5582e9c00000-7fffe1234000 ---p 00000000 00:00 0 [rollup]\n"
+                    "Rss:                4096 kB\n"
+                    "Pss:                1536 kB\n"
+                    "Shared_Clean:       2560 kB\n");
+    double pss_mb = 0.0;
+    assert(devgov_parse_pss_file(pss_file, &pss_mb) == 0);
+    assert(pss_mb > 1.49 && pss_mb < 1.51);
+    unlink(pss_file);
+
+    char pss_bad[] = "/tmp/devgov_pss_bad_XXXXXX";
+    int fd2 = mkstemp(pss_bad);
+    assert(fd2 >= 0);
+    close(fd2);
+    write_temp_text(pss_bad, "Rss: 1024 kB\n");
+    assert(devgov_parse_pss_file(pss_bad, &pss_mb) == -1);
+    unlink(pss_bad);
+
+    assert(devgov_parse_pss_file("/tmp/devgov_pss_missing", &pss_mb) == -1);
+}
+
 int main(void) {
     test_cfs_weights();
     test_json_escape();
     test_proc_util();
     test_psi_parser();
     test_cgroup_io_and_ctxt();
+    test_pss_parser();
     printf("[test_common] All common/ C unit tests passed.\n");
     return 0;
 }

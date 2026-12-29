@@ -115,4 +115,13 @@ int devgov_parse_io_file(const char *path, DevGovProcIo *out);
 /** Read /proc/<pid>/io gracefully (returns -1 on EACCES/ENOENT). */
 int devgov_read_proc_io(int pid, DevGovProcIo *out);
 
+/**
+ * Parse Proportional Set Size (Pss:) in kB from a smaps_rollup-formatted file
+ * and return it converted to MB. Returns 0 on success, -1 if unavailable.
+ */
+int devgov_parse_pss_file(const char *path, double *pss_mb_out);
+
+/** Read /proc/<pid>/smaps_rollup gracefully (returns -1 on EACCES/ENOENT). */
+int devgov_read_proc_pss_mb(int pid, double *pss_mb_out);
+
 #endif /* DEVGOV_PROC_UTIL_H */

@@ -292,6 +292,45 @@ class TestMonitorReliability(unittest.TestCase):
                 if os.path.exists(path):
                     os.remove(path)
 
+    def test_with_pss_opt_in_flag(self):
+        """Default run skips smaps_rollup (pss_mb=null); --with-pss populates it."""
+        proc = subprocess.Popen(["sleep", "30"])
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf1:
+            out_default = tf1.name
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf2:
+            out_pss = tf2.name
+        try:
+            r1 = subprocess.run(
+                [MONITOR_BIN, "--output", out_default, "--oneshot"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            with open(out_default, "r", encoding="utf-8") as f:
+                d1 = json.load(f)
+            e1 = [p for p in d1["processes"] if p["pid"] == proc.pid][0]
+            self.assertIn("pss_mb", e1)
+            self.assertIsNone(e1["pss_mb"])
+
+            r2 = subprocess.run(
+                [MONITOR_BIN, "--output", out_pss, "--oneshot", "--with-pss"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            with open(out_pss, "r", encoding="utf-8") as f:
+                d2 = json.load(f)
+            e2 = [p for p in d2["processes"] if p["pid"] == proc.pid][0]
+            self.assertIn("pss_mb", e2)
+            if os.path.exists(f"/proc/{proc.pid}/smaps_rollup") and e2["pss_mb"] is not None:
+                self.assertGreaterEqual(e2["pss_mb"], 0.0)
+                if e2["memory_mb"] is not None:
+                    self.assertLessEqual(e2["pss_mb"], e2["memory_mb"] + 0.5)
+        finally:
+            proc.terminate()
+            proc.wait()
+            for path in (out_default, out_default + ".tmp", out_pss, out_pss + ".tmp"):
+                if os.path.exists(path):
+                    os.remove(path)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

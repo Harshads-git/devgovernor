@@ -71,6 +71,11 @@
             "type": ["number", "null"],
             "minimum": 0.0
           },
+          "pss_mb": {
+            "type": ["number", "null"],
+            "minimum": 0.0,
+            "description": "Proportional Set Size (MB) from /proc/[pid]/smaps_rollup when --with-pss is passed"
+          },
           "nice_value": {
             "type": "integer",
             "minimum": -20,

@@ -138,6 +138,9 @@ def validate_snapshot_strict(data, schema):
         if "memory_mb" in p and p["memory_mb"] is not None:
             if not _is_num(p["memory_mb"]) or p["memory_mb"] < 0:
                 raise ValueError(f"processes[{idx}].memory_mb invalid")
+        if "pss_mb" in p and p["pss_mb"] is not None:
+            if not _is_num(p["pss_mb"]) or p["pss_mb"] < 0:
+                raise ValueError(f"processes[{idx}].pss_mb invalid")
         if "num_threads" in p and p["num_threads"] is not None:
             if not _is_int(p["num_threads"]) or p["num_threads"] < 1:
                 raise ValueError(f"processes[{idx}].num_threads invalid")

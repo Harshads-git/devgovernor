@@ -80,6 +80,8 @@ typedef struct {
     int nice_value;
     double memory_mb;
     int memory_available;     /* 1 if RSS was readable, 0 otherwise */
+    double pss_mb;
+    int pss_available;        /* 1 if smaps_rollup Pss was read (--with-pss) */
     unsigned long utime;      /* user mode CPU ticks (stat field 14) */
     unsigned long stime;      /* kernel mode CPU ticks (stat field 15) */
     long num_threads;         /* thread count (stat field 20) */
@@ -415,7 +417,7 @@ static int read_proc_stat_fields(int pid,
 }
 
 /* Scan all processes currently running in /proc into a dynamic ProcessList */
-static int scan_all_processes(ProcessList *list) {
+static int scan_all_processes(ProcessList *list, int with_pss) {
     DIR *dir = opendir("/proc");
     if (!dir) {
         fprintf(stderr, "Error opening /proc: %s\n", strerror(errno));
@@ -467,6 +469,14 @@ static int scan_all_processes(ProcessList *list) {
         p->cgroup_available =
             (devgov_read_proc_cgroup(pid, p->cgroup, sizeof(p->cgroup)) == 0);
         devgov_read_proc_io(pid, &p->io);
+
+        /* 1c. Opt-in Proportional Set Size via smaps_rollup (--with-pss) */
+        if (with_pss) {
+            p->pss_available = (devgov_read_proc_pss_mb(pid, &p->pss_mb) == 0);
+        } else {
+            p->pss_available = 0;
+            p->pss_mb = 0.0;
+        }
 
         /* 2. Read Nice Value via shared helper (clears errno before getpriority) */
         int nice = 0;
@@ -679,6 +689,11 @@ static int export_json_snapshot(const char *output_path, const ProcessList *proc
         } else {
             fprintf(f, "      \"memory_mb\": null,\n");
         }
+        if (p->pss_available) {
+            fprintf(f, "      \"pss_mb\": %.1f,\n", p->pss_mb);
+        } else {
+            fprintf(f, "      \"pss_mb\": null,\n");
+        }
 
         fprintf(f, "      \"nice_value\": %d,\n", p->nice_value);
         if (p->threads_available) {
@@ -785,6 +800,7 @@ static void print_usage(const char *prog) {
     printf("  --output <file>       Path to output JSON file (default: data/processes.json)\n");
     printf("  --interval <seconds>  Sampling interval in seconds (default: 1)\n");
     printf("  --oneshot             Take a single two-point sample, write JSON, and exit\n");
+    printf("  --with-pss            Collect opt-in PSS memory via /proc/<pid>/smaps_rollup\n");
     printf("  --iterations <N>      Run exactly N sampling cycles and exit\n");
     printf("  --classify <name>     Print workload category for a process name and exit\n");
     printf("  --help                Show this help message\n");
@@ -794,6 +810,7 @@ int main(int argc, char *argv[]) {
     const char *output_file = "data/processes.json";
     int interval_sec = DEFAULT_INTERVAL_SEC;
     int oneshot = 0;
+    int with_pss = 0;
     int max_iterations = -1;
 
     /* Parse command-line arguments */
@@ -807,6 +824,8 @@ int main(int argc, char *argv[]) {
             }
         } else if (strcmp(argv[i], "--oneshot") == 0) {
             oneshot = 1;
+        } else if (strcmp(argv[i], "--with-pss") == 0) {
+            with_pss = 1;
         } else if (strcmp(argv[i], "--iterations") == 0 && i + 1 < argc) {
             if (parse_positive_int(argv[++i], &max_iterations) != 0) {
                 fprintf(stderr, "Error: --iterations must be a positive integer\n");
@@ -861,8 +880,8 @@ int main(int argc, char *argv[]) {
         struct timespec t_start, t_end;
         clock_gettime(CLOCK_MONOTONIC, &t_start);
 
-        /* First point sample */
-        int count1 = scan_all_processes(&sample1);
+        /* First point sample (skip smaps_rollup to avoid walking page tables twice) */
+        int count1 = scan_all_processes(&sample1, 0);
         if (count1 < 0) {
             fprintf(stderr, "Failed to scan /proc\n");
             break;
@@ -883,8 +902,8 @@ int main(int argc, char *argv[]) {
         double elapsed_sec = (t_end.tv_sec - t_start.tv_sec) +
                              (t_end.tv_nsec - t_start.tv_nsec) / 1e9;
 
-        /* Second point sample */
-        int count2 = scan_all_processes(&sample2);
+        /* Second point sample (collect PSS only here when --with-pss is enabled) */
+        int count2 = scan_all_processes(&sample2, with_pss);
         if (count2 < 0) {
             fprintf(stderr, "Failed to scan /proc second time\n");
             break;

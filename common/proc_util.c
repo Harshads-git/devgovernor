@@ -297,3 +297,40 @@ int devgov_read_proc_io(int pid, DevGovProcIo *out) {
     }
     return devgov_parse_io_file(path, out);
 }
+
+int devgov_parse_pss_file(const char *path, double *pss_mb_out) {
+    if (!path || !pss_mb_out) return -1;
+    *pss_mb_out = 0.0;
+
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "Pss:", 4) == 0) {
+            long pss_kb = 0;
+            if (sscanf(line + 4, "%ld", &pss_kb) == 1 && pss_kb >= 0) {
+                *pss_mb_out = (double)pss_kb / 1024.0;
+                found = 1;
+                break;
+            }
+        }
+    }
+
+    fclose(f);
+    return found ? 0 : -1;
+}
+
+int devgov_read_proc_pss_mb(int pid, double *pss_mb_out) {
+    if (pid <= 0 || !pss_mb_out) return -1;
+    *pss_mb_out = 0.0;
+    char path[DEVGOV_MAX_PATH_LEN];
+    int path_len = snprintf(path, sizeof(path), "/proc/%d/smaps_rollup", pid);
+    if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
+        return -1;
+    }
+    return devgov_parse_pss_file(path, pss_mb_out);
+}
