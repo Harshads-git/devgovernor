@@ -62,14 +62,13 @@ class DevGovernorHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=WEB_DIR, **kwargs)
 
     def end_headers(self):
-        # Strict security headers; no wildcard CORS.
-        # Note: 'unsafe-inline' will be dropped once inline handlers move to ES modules (Day 11).
+        # Strict security headers; no wildcard CORS and no unsafe-inline scripts.
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "default-src 'self'; script-src 'self'; "
             "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
             "connect-src 'self'; frame-ancestors 'none'",
         )

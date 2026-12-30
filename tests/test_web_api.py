@@ -79,7 +79,12 @@ class TestWebServerSecurity(unittest.TestCase):
         self.assertEqual(headers.get("X-Frame-Options"), "DENY")
         self.assertEqual(headers.get("Referrer-Policy"), "no-referrer")
         self.assertIn("Content-Security-Policy", headers)
+        self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        self.assertNotIn("script-src 'self' 'unsafe-inline'", headers["Content-Security-Policy"])
         self.assertNotIn("Access-Control-Allow-Origin", headers)
+
+        js_status, _, _ = self._request("GET", "/js/main.js")
+        self.assertEqual(js_status, 200)
 
     def test_directory_listing_disabled(self):
         status, _, _ = self._request("GET", "/data/")

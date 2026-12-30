@@ -81,4 +81,7 @@ jobs:
         run: ruff check .
 
       - name: Check frontend JavaScript syntax
-        run: node --check web/app.js
+        run: |
+          for f in web/js/*.js; do
+            node --check "$f"
+          done
