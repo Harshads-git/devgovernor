@@ -1,7 +1,12 @@
 /**
  * DevGovernor — Web Dashboard Entrypoint (ES Module)
  */
-import { fetchActions, fetchProcesses } from "./api.js";
+import {
+  closeEventStream,
+  connectEventStream,
+  fetchActions,
+  fetchProcesses
+} from "./api.js";
 import { EMBEDDED_SAMPLE_DATA } from "./constants.js";
 import {
   prefillGovernor,
@@ -22,30 +27,54 @@ import {
 } from "./process-table.js";
 import { state } from "./state.js";
 
+function applySnapshot(processData, actionsData) {
+  state.processData = processData;
+  state.actionsData = actionsData || [];
+  renderMetrics();
+  renderProcessTable();
+  renderActionHistory();
+  updateStatusBadge();
+}
+
 async function fetchData() {
   try {
-    state.processData = await fetchProcesses();
-    state.actionsData = await fetchActions();
-    renderMetrics();
-    renderProcessTable();
-    renderActionHistory();
-    updateStatusBadge();
+    const [procs, acts] = await Promise.all([fetchProcesses(), fetchActions()]);
+    applySnapshot(procs, acts);
   } catch (err) {
     console.warn("Using embedded fallback dataset:", err);
-    state.processData = { ...EMBEDDED_SAMPLE_DATA, _source: "sample" };
-    renderMetrics();
-    renderProcessTable();
-    updateStatusBadge();
+    applySnapshot({ ...EMBEDDED_SAMPLE_DATA, _source: "sample" }, state.actionsData);
   }
 }
 
-function startAutoRefresh() {
+function startPollingFallback() {
+  if (state.sseConnected || !state.isAutoRefresh) return;
   clearInterval(state.autoRefreshTimer);
   state.autoRefreshTimer = setInterval(() => {
-    if (!document.hidden && state.isAutoRefresh) {
+    if (!document.hidden && state.isAutoRefresh && !state.sseConnected) {
       fetchData();
     }
   }, 2000);
+}
+
+function startLiveSync() {
+  stopLiveSync();
+  if (!state.isAutoRefresh || document.hidden) return;
+  connectEventStream(
+    payload => {
+      clearInterval(state.autoRefreshTimer);
+      state.autoRefreshTimer = null;
+      applySnapshot(payload.processes, payload.actions);
+    },
+    () => {
+      startPollingFallback();
+    }
+  );
+}
+
+function stopLiveSync() {
+  closeEventStream();
+  clearInterval(state.autoRefreshTimer);
+  state.autoRefreshTimer = null;
 }
 
 // Tab switching
@@ -79,9 +108,9 @@ if (autoRefreshBtn) {
     autoRefreshBtn.classList.toggle("btn-primary", state.isAutoRefresh);
     if (state.isAutoRefresh) {
       fetchData();
-      startAutoRefresh();
+      startLiveSync();
     } else {
-      clearInterval(state.autoRefreshTimer);
+      stopLiveSync();
     }
   });
 }
@@ -128,11 +157,15 @@ document.getElementById("filter-category")?.addEventListener("change", renderPro
 
 // Initialize immediately when tab becomes visible again
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && state.isAutoRefresh) {
+  if (!state.isAutoRefresh) return;
+  if (document.hidden) {
+    stopLiveSync();
+  } else {
     fetchData();
+    startLiveSync();
   }
 });
 
 setPerformanceMode("before");
 fetchData();
-startAutoRefresh();
+startLiveSync();

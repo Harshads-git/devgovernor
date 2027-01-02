@@ -218,6 +218,90 @@ class TestWebServerSecurity(unittest.TestCase):
             if os.path.exists(empty_act):
                 os.remove(empty_act)
 
+    def test_sse_stream_blocks_foreign_origin(self):
+        status, _, _ = self._request(
+            "GET", "/api/stream?max_events=1",
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(status, 403)
+
+    def test_sse_stream_emits_initial_and_updated_snapshot(self):
+        fd_proc, proc_path = tempfile.mkstemp(suffix=".json", prefix="sse_proc_")
+        os.close(fd_proc)
+        fd_act, act_path = tempfile.mkstemp(suffix=".jsonl", prefix="sse_act_")
+        os.close(fd_act)
+
+        def write_snap(proc_count):
+            snap = {
+                "schema_version": 1,
+                "timestamp": "2027-01-02T00:00:00Z",
+                "sampling_interval_seconds": 1.0,
+                "process_count": proc_count,
+                "processes": [
+                    {
+                        "pid": 100 + i, "ppid": 1, "name": f"worker{i}",
+                        "state": "S", "cpu_percent": 1.0, "memory_mb": 10.0,
+                        "nice_value": 0, "workload_category": "development_server",
+                    }
+                    for i in range(proc_count)
+                ],
+            }
+            tmp = proc_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(snap, f)
+            os.replace(tmp, proc_path)
+
+        write_snap(1)
+        sse_httpd = web_server.DevGovernorServer(
+            ("127.0.0.1", 0),
+            web_server.DevGovernorHandler,
+            processes_file=proc_path,
+            actions_file=act_path,
+        )
+        sse_port = sse_httpd.server_address[1]
+        t = threading.Thread(target=sse_httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", sse_port, timeout=5)
+            conn.request("GET", "/api/stream?max_events=2")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", resp.getheader("Content-Type", ""))
+
+            # Read first SSE snapshot
+            events = []
+
+            def read_one():
+                data_line = None
+                while True:
+                    line = resp.fp.readline().decode("utf-8")
+                    if not line:
+                        return None
+                    line = line.strip()
+                    if line.startswith("data: "):
+                        data_line = json.loads(line[6:])
+                    elif line == "" and data_line is not None:
+                        return data_line
+
+            events.append(read_one())
+            # Trigger atomic snapshot update with 2 processes
+            time.sleep(0.05)
+            write_snap(2)
+            events.append(read_one())
+            conn.close()
+
+            self.assertEqual(len(events), 2)
+            self.assertEqual(events[0]["processes"]["process_count"], 1)
+            self.assertEqual(events[0]["processes"]["_source"], "live")
+            self.assertEqual(events[1]["processes"]["process_count"], 2)
+        finally:
+            sse_httpd.shutdown()
+            sse_httpd.server_close()
+            t.join(timeout=3)
+            for p in (proc_path, proc_path + ".tmp", act_path):
+                if os.path.exists(p):
+                    os.remove(p)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

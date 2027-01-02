@@ -38,9 +38,12 @@ export function updateStatusBadge() {
   const badge = document.getElementById("status-indicator");
   if (!badge) return;
   const isLive = state.processData && state.processData._source === "live";
+  const label = isLive
+    ? (state.sseConnected ? "Live Linux /proc (SSE)" : "Live Linux /proc Sync")
+    : "Sample Demo Snapshot";
   badge.innerHTML = `
     <span class="status-dot" style="background-color: ${isLive ? "#10b981" : "#06b6d4"};"></span>
-    <span>${isLive ? "Live Linux /proc Sync" : "Sample Demo Snapshot"}</span>
+    <span>${label}</span>
   `;
 }
 

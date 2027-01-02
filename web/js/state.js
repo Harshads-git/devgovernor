@@ -9,6 +9,8 @@ export const state = {
   sortAscending: false,
   autoRefreshTimer: null,
   isAutoRefresh: true,
+  sseConnected: false,
+  eventSource: null,
   expandedParentPids: new Set(),
   currentPerfMode: "before"
 };

@@ -29,8 +29,10 @@ import os
 import secrets
 import subprocess
 import sys
+import threading
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 WEB_DIR = os.path.join(PROJECT_ROOT, "web")
@@ -54,7 +56,12 @@ class DevGovernorServer(ThreadingHTTPServer):
         self.processes_file = processes_file or PROCESSES_FILE
         self.actions_file = actions_file or ACTIONS_FILE
         self.governor_bin = governor_bin or GOVERNOR_BIN
+        self.stop_event = threading.Event()
         super().__init__(server_address, handler_class)
+
+    def shutdown(self):
+        self.stop_event.set()
+        super().shutdown()
 
 
 class DevGovernorHandler(SimpleHTTPRequestHandler):
@@ -138,6 +145,8 @@ class DevGovernorHandler(SimpleHTTPRequestHandler):
             self.handle_get_actions()
         elif parsed.path == "/api/status":
             self.handle_get_status()
+        elif parsed.path == "/api/stream":
+            self.handle_get_stream(parse_qs(parsed.query))
         elif parsed.path in ("/", "/index.html"):
             self.path = "/index.html"
             super().do_GET()
@@ -153,43 +162,115 @@ class DevGovernorHandler(SimpleHTTPRequestHandler):
         else:
             self.send_json_error(404, "Endpoint not found")
 
-    def handle_get_processes(self):
+    def _read_processes_payload(self):
         proc_file = self.server.processes_file
         use_live = os.path.exists(proc_file) and os.path.getsize(proc_file) > 0
         target = proc_file if use_live else PROCESSES_SAMPLE
-        try:
-            with open(target, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            data["_source"] = "live" if use_live else "sample"
-            data["_file"] = os.path.basename(target)
-            self._write_json(200, data)
-        except Exception as e:
-            self.send_json_error(500, f"Error reading processes: {e}")
+        with open(target, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["_source"] = "live" if use_live else "sample"
+        data["_file"] = os.path.basename(target)
+        return data
 
-    def handle_get_actions(self):
+    def _read_actions_payload(self):
         act_file = self.server.actions_file
         use_live = os.path.exists(act_file)
         target = act_file if use_live else ACTIONS_SAMPLE
         records = []
+        if os.path.exists(target):
+            with open(target, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            rec = json.loads(line)
+                            if isinstance(rec, dict):
+                                records.append(rec)
+                        except json.JSONDecodeError:
+                            continue
+        return {
+            "count": len(records),
+            "source": "live" if use_live else "sample",
+            "actions": records[-50:],
+        }
+
+    def _file_signature(self, path):
         try:
-            if os.path.exists(target):
-                with open(target, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            try:
-                                rec = json.loads(line)
-                                if isinstance(rec, dict):
-                                    records.append(rec)
-                            except json.JSONDecodeError:
-                                continue
-            self._write_json(200, {
-                "count": len(records),
-                "source": "live" if use_live else "sample",
-                "actions": records[-50:],
-            })
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def handle_get_processes(self):
+        try:
+            self._write_json(200, self._read_processes_payload())
+        except Exception as e:
+            self.send_json_error(500, f"Error reading processes: {e}")
+
+    def handle_get_actions(self):
+        try:
+            self._write_json(200, self._read_actions_payload())
         except Exception as e:
             self.send_json_error(500, f"Error reading actions: {e}")
+
+    def handle_get_stream(self, query_params):
+        """Stream live process & action snapshots via Server-Sent Events (SSE)."""
+        if not self._is_same_origin():
+            self.send_json_error(403, "Cross-origin stream blocked")
+            return
+
+        max_events = None
+        if "max_events" in query_params:
+            try:
+                val = int(query_params["max_events"][0])
+                if val > 0:
+                    max_events = val
+            except (ValueError, IndexError):
+                return self.send_json_error(400, "Invalid max_events parameter")
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        def write_raw(chunk):
+            self.wfile.write(chunk.encode("utf-8"))
+            self.wfile.flush()
+
+        last_sig = None
+        events_sent = 0
+        last_keepalive = time.monotonic()
+
+        try:
+            while not self.server.stop_event.is_set():
+                sig = (
+                    self._file_signature(self.server.processes_file),
+                    self._file_signature(self.server.actions_file),
+                )
+                if events_sent == 0 or sig != last_sig:
+                    try:
+                        payload = {
+                            "processes": self._read_processes_payload(),
+                            "actions": self._read_actions_payload()["actions"],
+                        }
+                    except Exception:
+                        payload = None
+
+                    if payload is not None:
+                        write_raw(f"event: snapshot\ndata: {json.dumps(payload)}\n\n")
+                        last_sig = sig
+                        events_sent += 1
+                        last_keepalive = time.monotonic()
+                        if max_events is not None and events_sent >= max_events:
+                            break
+                elif time.monotonic() - last_keepalive >= 15.0:
+                    write_raw(": keepalive\n\n")
+                    last_keepalive = time.monotonic()
+
+                self.server.stop_event.wait(0.4)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def handle_get_status(self):
         proc_file = self.server.processes_file
@@ -323,6 +404,7 @@ def main():
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[DevGovernor Web] Server stopped cleanly.")
+        httpd.stop_event.set()
         httpd.server_close()
 
 

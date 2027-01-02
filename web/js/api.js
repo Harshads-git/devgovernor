@@ -95,3 +95,37 @@ export async function postSetNice(pid, targetNice) {
   }
   return { ok: res.ok, status: res.status, data: json };
 }
+
+export function connectEventStream(onSnapshot, onFallback) {
+  if (typeof EventSource === "undefined") {
+    if (onFallback) onFallback();
+    return null;
+  }
+
+  const es = new EventSource("/api/stream");
+  es.addEventListener("snapshot", event => {
+    try {
+      const payload = JSON.parse(event.data);
+      state.sseConnected = true;
+      if (onSnapshot) onSnapshot(payload);
+    } catch {
+      // Ignore malformed frame
+    }
+  });
+  es.onerror = () => {
+    state.sseConnected = false;
+    es.close();
+    if (state.eventSource === es) state.eventSource = null;
+    if (onFallback) onFallback();
+  };
+  state.eventSource = es;
+  return es;
+}
+
+export function closeEventStream() {
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+  state.sseConnected = false;
+}
